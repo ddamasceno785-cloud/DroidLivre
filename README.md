@@ -1,0 +1,122 @@
+# DroidLivre
+
+<img src="docs/logo.png" alt="Logo da DroidLivre" width="160">
+
+Loja de apps livres para Android, no estilo dos catálogos do F-Droid, com
+instalação direta pelo [Shizuku](https://shizuku.rikka.app/) ou pelo
+instalador do celular. Feita para aparelhos onde o instalador normal do
+Android está bloqueado ou instável — por exemplo, com a trava de FRP presa
+ativa — mas o Shizuku funciona.
+
+A DroidLivre não é afiliada ao F-Droid, ao Google nem ao Shizuku. Os
+catálogos e apps vêm dos repositórios de terceiros listados abaixo.
+
+| Tema claro | Tema escuro |
+|---|---|
+| <img src="docs/previa-clara.png" alt="Prévia da DroidLivre em tema claro" width="280"> | <img src="docs/previa-escura.png" alt="Prévia da DroidLivre em tema escuro" width="280"> |
+
+*Prévias do layout; no aparelho, os ícones são os reais de cada app.*
+
+## Funções
+
+- Catálogo em seções (atualizados recentemente, novidades e prateleiras por
+  categoria), grade de categorias, busca por nome ou pacote e página do app
+  com informações, "o que há de novo", descrição e permissões.
+- Abertura imediata e carregamento progressivo: a interface abre na hora e
+  o catálogo vai populando a lista aos poucos durante a sincronização.
+- Download de APK com verificação SHA-256 contra o índice do repositório
+  antes de instalar. Se o hash não conferir, o download é descartado.
+- Aba de atualizações comparando os apps instalados com o catálogo.
+- Tema claro, escuro ou seguindo o sistema, aplicado na hora.
+- Cores da interface derivadas da logo, nos dois temas.
+
+## Métodos de instalação
+
+Nos Ajustes, você escolhe o método padrão; na página de cada app, um botão
+secundário usa o outro método só naquela instalação.
+
+- **Shizuku** (padrão): instala e atualiza direto como shell
+  (`pm install -r -t`), sem passar pelo instalador do sistema. Requer o
+  Shizuku ativo e autorizado. É o caminho para aparelhos onde o instalador
+  normal está bloqueado.
+- **Instalador do celular**: caminho normal do Android. O app baixa,
+  verifica o SHA-256 e abre o instalador do sistema; o Android pede a
+  permissão de instalar apps desconhecidos. Em aparelho com trava de FRP
+  ativa, esse caminho pode ser recusado pelo sistema.
+
+## Lojas incluídas
+
+Repositórios no formato F-Droid, todos verificados antes de entrar.
+Ligadas por padrão: F-Droid oficial, NewPipe, Molly, Briar, Bitwarden,
+Session e Threema. Desligadas por padrão, um toque para ligar nos Ajustes:
+IzzyOnDroid, Guardian Project, microG e KDE (nightly). Quando um app existe
+em mais de uma loja, fica a versão mais nova e a página dele mostra de qual
+loja veio.
+
+### Lojas personalizadas
+
+Em Ajustes → Lojas e repositórios → Adicionar loja personalizada, qualquer
+repositório no formato F-Droid pode entrar, por HTTPS — a URL do
+repositório ou a URL com `?fingerprint=…` que a loja divulga. Loja em HTTP
+é recusada, porque o índice manda baixar e instalar APKs. Lojas
+personalizadas podem ser ligadas, desligadas e removidas, e ficam salvas
+entre aberturas. A fingerprint, quando informada, fica registrada; os
+downloads continuam conferidos por SHA-256 contra o índice.
+
+## Requisitos
+
+- Android 8.0 (API 26) ou mais novo.
+- Para instalar pelo Shizuku: Shizuku instalado, ativo e autorizado.
+  Pelo instalador do celular, o Shizuku não é necessário.
+
+## Privacidade
+
+Sem conta, sem rastreamento e sem servidor próprio. A DroidLivre só acessa
+os repositórios que você deixar ligados, para baixar catálogos, ícones e os
+APKs que você pedir. Catálogo, ícones e APKs baixados ficam em cache local
+e podem ser apagados nos Ajustes.
+
+## Como compilar
+
+Sem Gradle: `aapt2 -> javac -> d8 -> zipalign -> apksigner` (ver
+`build.sh`). Requer JDK 17 e Android SDK (build-tools 34 e platform
+android-34). Aponte `TOOLCHAIN` para a pasta que contém `jdk-17/` e `sdk/`,
+ou ajuste `JAVA_HOME`, `BUILD_TOOLS` e `ANDROID_JAR`:
+
+```bash
+TOOLCHAIN=~/android-toolchain ./build.sh
+```
+
+O APK sai em `build/DroidLivre-0.6.0.apk`. Se não houver keystore, o build
+gera uma local (`droidlivre.keystore`, fora do Git pelo `.gitignore`).
+Guarde essa chave: versões novas precisam da mesma assinatura para
+instalar por cima.
+
+As bibliotecas oficiais do Shizuku 13.1.5 (api, provider, aidl e shared,
+do Maven Central) estão em `libs/`. Os quatro módulos são necessários:
+sem aidl/shared, o app fecha na abertura ao receber a conexão do Shizuku.
+
+Testes simulados na JVM (parser do índice real, ícones, hash, validação de
+URL de loja personalizada):
+
+```bash
+./run_tests.sh <index-v1.json> [apk-para-conferir-hash] [nome=outro-indice.json ...]
+```
+
+## Estrutura
+
+- `src/dev/davi/lojalivre/` — código Java do app (pacote
+  `dev.davi.lojalivre`, mantido desde as primeiras versões para instalar
+  por cima sem perder dados).
+- `res/` — ícone e logo.
+- `libs/` — bibliotecas oficiais do Shizuku.
+- `test/` — testes simulados na JVM.
+- `docs/` — logo e prévias.
+
+## Licença
+
+MIT — ver [LICENSE](LICENSE). Copyright (c) 2026 Davi Damasceno.
+
+Os repositórios e apps exibidos pertencem aos seus respectivos projetos
+(F-Droid, IzzyOnDroid, NewPipe, Molly, Briar, Bitwarden, Session, Threema,
+Guardian Project, microG, KDE e lojas personalizadas que você adicionar).
