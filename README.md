@@ -27,7 +27,14 @@ catálogos e apps vêm dos repositórios de terceiros listados abaixo.
 - Download de APK com verificação SHA-256 contra o índice do repositório
   antes de instalar. Se o hash não conferir, o download é descartado.
 - Aba de atualizações comparando os apps instalados com o catálogo.
-- Tema claro, escuro ou seguindo o sistema, aplicado na hora.
+- Tema claro, escuro ou seguindo o sistema, aplicado na hora, com contraste
+  revisado nos dois temas.
+- Fonte GitHub: apps open source que publicam APK nas releases oficiais
+  (Obtainium, Shizuku, Seal, Mihon, LocalSend e mais), integrados ao
+  catalogo; da para adicionar repositorio GitHub personalizado (dono/repo).
+- Prateleira "Para voce": aprende localmente, sem conta e sem enviar dados,
+  quais tipos de app voce instala, abre e busca. Da para desligar e apagar
+  o aprendizado nos Ajustes.
 - Cores da interface derivadas da logo, nos dois temas.
 
 ## Métodos de instalação
@@ -87,7 +94,7 @@ ou ajuste `JAVA_HOME`, `BUILD_TOOLS` e `ANDROID_JAR`:
 TOOLCHAIN=~/android-toolchain ./build.sh
 ```
 
-O APK sai em `build/DroidLivre-0.6.0.apk`. Se não houver keystore, o build
+O APK sai em `build/DroidLivre-0.7.1.apk`. Se não houver keystore, o build
 gera uma local (`droidlivre.keystore`, fora do Git pelo `.gitignore`).
 Guarde essa chave: versões novas precisam da mesma assinatura para
 instalar por cima.
