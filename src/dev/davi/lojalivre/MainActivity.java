@@ -1,0 +1,1848 @@
+package dev.davi.lojalivre;
+
+import android.app.Activity;
+import android.app.AlertDialog;
+import android.content.DialogInterface;
+import android.content.Intent;
+import android.content.SharedPreferences;
+import android.content.res.Configuration;
+import android.net.Uri;
+import android.provider.Settings;
+import android.content.pm.PackageInfo;
+import android.content.pm.PackageManager;
+import android.graphics.Color;
+import android.graphics.Typeface;
+import android.graphics.drawable.GradientDrawable;
+import android.os.Build;
+import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.text.Editable;
+import android.text.TextWatcher;
+import android.view.Gravity;
+import android.view.View;
+import android.view.ViewGroup;
+import android.widget.AbsListView;
+import android.widget.AdapterView;
+import android.widget.BaseAdapter;
+import android.widget.Button;
+import android.widget.EditText;
+import android.widget.FrameLayout;
+import android.widget.GridLayout;
+import android.widget.HorizontalScrollView;
+import android.widget.ImageView;
+import android.widget.LinearLayout;
+import android.widget.ListView;
+import android.widget.ProgressBar;
+import android.widget.ScrollView;
+import android.widget.Switch;
+import android.widget.TextView;
+import android.widget.Toast;
+
+import java.io.File;
+import java.text.SimpleDateFormat;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Comparator;
+import java.util.Date;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+
+/** Loja de apps livres estilo F-Droid, com instalador Shizuku e do sistema. */
+public class MainActivity extends Activity {
+    // Nome do app centralizado: trocar aqui (e o label do manifesto) renomeia a loja.
+    static final String APP_NAME = "DroidLivre";
+    static final String APP_VERSION = "0.6.0";
+    // Cores pre-definidas da logo DroidLivre (amostradas da arte):
+    // petroleo #06373B, azul #008DFF, verde #23CB4E, vermelho #FF2E2C,
+    // amarelo #FFD404. Petroleo manda; facets sao acentos pontuais.
+    // Cores de superficie/texto mudam com o tema (claro/escuro); o petroleo
+    // e os facets da logo sao os mesmos nos dois temas.
+    static int BG = 0xFFF2F7F7;
+    static int SURFACE = 0xFFFFFFFF;
+    static int TEXT = 0xFF0A2429;
+    static int MUTED = 0xFF527078;
+    static final int ACCENT = 0xFF06373B;        // petroleo: botoes/selecao
+    static final int ACCENT_DARK = 0xFF06373B;
+    static int ACCENT_SOFT = 0xFFDCEEEF;
+    static int BORDER = 0xFFCFE0E2;
+    static final int BLUE = 0xFF008DFF;
+    static int BLUE_DARK = 0xFF0069C0;
+    static final int GREEN = 0xFF23CB4E;
+    static int GREEN_DARK = 0xFF0E7A34;
+    static final int RED = 0xFFFF2E2C;
+    static int RED_DARK = 0xFFC81E1E;
+    static final int YELLOW = 0xFFFFD404;
+    static int YELLOW_DARK = 0xFF7A5E00;
+    static int WARN = 0xFFC81E1E;
+    static final int[] FACETS = {BLUE, GREEN, RED, YELLOW};
+    static final int[] FACETS_DARK = new int[4];
+    static boolean darkTheme = false;
+
+    /** Aplica a paleta da logo no tema claro ou escuro. */
+    static void applyPalette(boolean dark) {
+        darkTheme = dark;
+        if (dark) {
+            BG = 0xFF0A1E22;
+            SURFACE = 0xFF123036;
+            TEXT = 0xFFEAF4F4;
+            MUTED = 0xFF9FBEC2;
+            ACCENT_SOFT = 0xFF17434A;
+            BORDER = 0xFF1E454B;
+            BLUE_DARK = 0xFF5DB9FF;
+            GREEN_DARK = 0xFF4ADE80;
+            RED_DARK = 0xFFFF7A78;
+            YELLOW_DARK = 0xFFFFD404;
+        } else {
+            BG = 0xFFF2F7F7;
+            SURFACE = 0xFFFFFFFF;
+            TEXT = 0xFF0A2429;
+            MUTED = 0xFF527078;
+            ACCENT_SOFT = 0xFFDCEEEF;
+            BORDER = 0xFFCFE0E2;
+            BLUE_DARK = 0xFF0069C0;
+            GREEN_DARK = 0xFF0E7A34;
+            RED_DARK = 0xFFC81E1E;
+            YELLOW_DARK = 0xFF7A5E00;
+        }
+        WARN = RED_DARK;
+        FACETS_DARK[0] = BLUE_DARK;
+        FACETS_DARK[1] = GREEN_DARK;
+        FACETS_DARK[2] = RED_DARK;
+        FACETS_DARK[3] = YELLOW_DARK;
+    }
+
+    private Store store;
+    private IconLoader icons;
+    private final ExecutorService bg = Executors.newCachedThreadPool();
+    private final Handler main = new Handler(Looper.getMainLooper());
+
+    private FrameLayout content;
+    private TextView statusBar;
+    private ProgressBar statusProgress;
+    private Button statusRetry;
+    private Button tabHome, tabCategories, tabUpdates, tabSettings;
+    private String currentTab = "home";
+    private String lastStatus = "";
+    private int lastStatusPercent = -2;
+    private AppEntry detailEntry = null;
+    private boolean syncing = false;
+    private boolean installing = false;
+    private int updatesCount = 0;
+
+    private volatile Map<String, Long> installedVersions = new HashMap<>();
+    private volatile boolean refreshingInstalled = false;
+    private volatile long lastInstalledRefresh = 0;
+    private long lastPartialUi = 0;
+
+    private String query = "";
+    private List<AppEntry> filtered = new ArrayList<>();
+    private AppAdapter adapter;
+    private ListView listView;
+    private TextView listHeader;
+    // pagina "ver tudo" (secao ou categoria); null = aba normal
+    private String listPageTitle = null;
+    private String listPageCategory = null;
+    private String listPageSection = null;
+    private List<AppEntry> novidadesCache = null;
+    private ScrollView homeScroll = null;
+    private int novidadesCacheSize = -1;
+
+    private static final String[][] CATEGORIES = {
+            {"System", "Sistema"},
+            {"Internet", "Internet"},
+            {"Multimedia", "Multimídia"},
+            {"Connectivity", "Conectividade"},
+            {"Security", "Segurança"},
+            {"Navigation", "Navegação"},
+            {"Development", "Desenvolvimento"},
+            {"Messaging", "Mensagens"},
+            {"Finance Manager", "Finanças"},
+            {"Sports & Health", "Saúde e esporte"},
+            {"Reading", "Leitura"},
+            {"Writing", "Escrita"},
+            {"Science & Education", "Ciência e educação"},
+            {"Puzzle Game", "Jogos de lógica"},
+            {"App Store & Updater", "Lojas e atualizadores"},
+    };
+    // prateleiras da pagina inicial
+    private static final String[][] SHELVES = {
+            {"System", "Sistema"},
+            {"Internet", "Internet"},
+            {"Multimedia", "Multimídia"},
+            {"Security", "Segurança"},
+            {"Messaging", "Mensagens"},
+            {"Development", "Desenvolvimento"},
+    };
+
+    @Override protected void onCreate(Bundle savedInstanceState) {
+        super.onCreate(savedInstanceState);
+        applyPalette(wantsDarkTheme());
+        // Primeira tela minima antes de qualquer inicializacao arriscada.
+        LinearLayout splash = new LinearLayout(this);
+        splash.setOrientation(LinearLayout.VERTICAL);
+        splash.setGravity(Gravity.CENTER);
+        splash.setBackgroundColor(ACCENT_DARK);
+        ImageView logo = new ImageView(this);
+        logo.setImageResource(R.drawable.logo);
+        logo.setLayoutParams(new LinearLayout.LayoutParams(dp(120), dp(120)));
+        splash.addView(logo);
+        TextView name = text(APP_NAME, 26, Color.WHITE, true);
+        name.setGravity(Gravity.CENTER);
+        name.setPadding(0, dp(14), 0, dp(4));
+        splash.addView(name);
+        TextView sub = text("Abrindo…", 14, 0xFFB9D8D2, false);
+        sub.setGravity(Gravity.CENTER);
+        splash.addView(sub);
+        setContentView(splash);
+        main.post(new Runnable() {
+            @Override public void run() {
+                try {
+                    initialize();
+                } catch (Throwable t) {
+                    LojaApp.writeError(MainActivity.this, t);
+                    showStartupError(t);
+                }
+            }
+        });
+    }
+
+    private boolean wantsDarkTheme() {
+        SharedPreferences prefs = getSharedPreferences("loja", MODE_PRIVATE);
+        String mode = prefs.getString("theme", Store.THEME_SYSTEM);
+        if (Store.THEME_DARK.equals(mode)) return true;
+        if (Store.THEME_LIGHT.equals(mode)) return false;
+        int night = getResources().getConfiguration().uiMode
+                & Configuration.UI_MODE_NIGHT_MASK;
+        return night == Configuration.UI_MODE_NIGHT_YES;
+    }
+
+    @Override public void onConfigurationChanged(Configuration newConfig) {
+        super.onConfigurationChanged(newConfig);
+        // tema "seguir o sistema": reaplica na hora se o sistema trocar
+        if (store != null && Store.THEME_SYSTEM.equals(store.themeMode())
+                && wantsDarkTheme() != darkTheme) {
+            applyPalette(wantsDarkTheme());
+            rebuildUi();
+        }
+    }
+
+    /** Recria as telas com a paleta atual, sem perder aba/busca/detalhe. */
+    private void rebuildUi() {
+        if (store == null) return;
+        setContentView(buildRoot());
+        paintTabs();
+        if (detailEntry != null) showDetail(detailEntry);
+        else refreshCurrent();
+        setStatus(lastStatus, lastStatusPercent);
+    }
+
+    private AlertDialog.Builder dialog() {
+        return new AlertDialog.Builder(this, darkTheme
+                ? android.R.style.Theme_Material_Dialog_Alert
+                : android.R.style.Theme_Material_Light_Dialog_Alert);
+    }
+
+    private void showStartupError(Throwable t) {
+        LinearLayout page = new LinearLayout(this);
+        page.setOrientation(LinearLayout.VERTICAL);
+        page.setPadding(dp(24), dp(32), dp(24), dp(24));
+        page.setBackgroundColor(BG);
+        ImageView logo = new ImageView(this);
+        logo.setImageResource(R.drawable.logo);
+        logo.setLayoutParams(new LinearLayout.LayoutParams(dp(72), dp(72)));
+        page.addView(logo);
+        TextView title = text("A " + APP_NAME + " não conseguiu abrir", 20, TEXT, true);
+        title.setPadding(0, dp(14), 0, 0);
+        page.addView(title);
+        TextView msg = text("Erro: " + t.getClass().getSimpleName()
+                + (t.getMessage() != null ? " — " + t.getMessage() : "")
+                + "\n\nO detalhe ficou guardado e aparece nos Ajustes "
+                + "na próxima abertura. Tire um print desta tela se puder.",
+                14, MUTED, false);
+        msg.setPadding(0, dp(12), 0, dp(16));
+        page.addView(msg);
+        Button retry = primaryButton("Tentar abrir de novo");
+        retry.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { recreate(); }
+        });
+        page.addView(retry);
+        setContentView(page);
+    }
+
+    private void initialize() {
+        store = new Store(this);
+        icons = new IconLoader(this);
+        setContentView(buildRoot());
+        showTab("home");
+        setStatus("Abrindo a loja…", -1);
+        refreshInstalledAsync(true);
+        bg.execute(new Runnable() {
+            @Override public void run() {
+                boolean had = false;
+                try { had = store.loadCache(); } catch (Throwable ignored) { }
+                final boolean hadCache = had;
+                main.post(new Runnable() {
+                    @Override public void run() {
+                        refreshCurrent();
+                        if (!hadCache) {
+                            setStatus("Primeira abertura: baixando o catálogo aos poucos…", -1);
+                            syncNow();
+                        } else if (store.cacheStale()) {
+                            setStatus(store.apps.size()
+                                    + " apps no catálogo. Atualizando aos poucos…", -1);
+                            syncNow();
+                        } else {
+                            setStatus(store.apps.size() + " apps no catálogo", -2);
+                        }
+                    }
+                });
+            }
+        });
+    }
+
+    @Override protected void onResume() {
+        super.onResume();
+        refreshInstalledAsync(false);
+    }
+
+    @Override public void onBackPressed() {
+        if (detailEntry != null) {
+            detailEntry = null;
+            refreshCurrent();
+        } else if (listPageTitle != null) {
+            listPageTitle = null;
+            listPageCategory = null;
+            listPageSection = null;
+            showTab(currentTab);
+        } else if (!query.isEmpty()) {
+            query = "";
+            showTab(currentTab);
+        } else {
+            super.onBackPressed();
+        }
+    }
+
+    // ---------------- estrutura ----------------
+    private View buildRoot() {
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setBackgroundColor(BG);
+
+        // barra superior: logo + nome + busca em destaque
+        LinearLayout header = new LinearLayout(this);
+        header.setOrientation(LinearLayout.VERTICAL);
+        header.setBackgroundColor(ACCENT_DARK);
+        header.setPadding(dp(16), dp(14), dp(16), dp(12));
+
+        LinearLayout titleRow = new LinearLayout(this);
+        titleRow.setOrientation(LinearLayout.HORIZONTAL);
+        titleRow.setGravity(Gravity.CENTER_VERTICAL);
+        ImageView logo = new ImageView(this);
+        logo.setImageResource(R.drawable.logo);
+        logo.setLayoutParams(new LinearLayout.LayoutParams(dp(42), dp(42)));
+        titleRow.addView(logo);
+        LinearLayout titles = new LinearLayout(this);
+        titles.setOrientation(LinearLayout.VERTICAL);
+        titles.setPadding(dp(12), 0, 0, 0);
+        titles.addView(text(APP_NAME, 22, Color.WHITE, true));
+        titles.addView(text("Apps livres, do seu jeito de instalar", 12, 0xFFB9D8D2, false));
+        titleRow.addView(titles);
+        header.addView(titleRow);
+
+        EditText search = new EditText(this);
+        search.setHint("Buscar app ou pacote…");
+        if (!query.isEmpty()) {
+            search.setText(query);
+            search.setSelection(query.length());
+        }
+        search.setSingleLine(true);
+        search.setTextSize(15);
+        search.setTextColor(TEXT);
+        search.setHintTextColor(MUTED);
+        GradientDrawable searchBg = new GradientDrawable();
+        searchBg.setCornerRadius(dp(999));
+        searchBg.setColor(SURFACE);
+        search.setBackground(searchBg);
+        search.setPadding(dp(16), dp(10), dp(16), dp(10));
+        LinearLayout.LayoutParams searchLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        searchLp.setMargins(0, dp(12), 0, 0);
+        search.setLayoutParams(searchLp);
+        search.addTextChangedListener(new TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence s, int a, int b, int c) { }
+            @Override public void onTextChanged(CharSequence s, int a, int b, int c) { }
+            @Override public void afterTextChanged(Editable s) {
+                query = s.toString();
+                detailEntry = null;
+                listPageTitle = null;
+                listPageCategory = null;
+                listPageSection = null;
+                if (!"home".equals(currentTab)) currentTab = "home";
+                paintTabs();
+                showHome();
+            }
+        });
+        header.addView(search);
+        root.addView(header);
+        // faixa com as quatro cores da logo
+        LinearLayout stripe = new LinearLayout(this);
+        stripe.setOrientation(LinearLayout.HORIZONTAL);
+        for (int facet : FACETS) {
+            View seg = new View(this);
+            seg.setBackgroundColor(facet);
+            seg.setLayoutParams(new LinearLayout.LayoutParams(0, dp(4), 1f));
+            stripe.addView(seg);
+        }
+        root.addView(stripe);
+
+        // status discreto da sincronizacao
+        LinearLayout statusRow = new LinearLayout(this);
+        statusRow.setOrientation(LinearLayout.HORIZONTAL);
+        statusRow.setGravity(Gravity.CENTER_VERTICAL);
+        statusRow.setPadding(dp(16), dp(5), dp(16), dp(5));
+        statusBar = text("", 12, MUTED, false);
+        statusBar.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        statusProgress = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
+        statusProgress.setMax(100);
+        statusProgress.setProgressTintList(android.content.res.ColorStateList.valueOf(BLUE));
+        statusProgress.setIndeterminateTintList(android.content.res.ColorStateList.valueOf(BLUE));
+        statusProgress.setLayoutParams(new LinearLayout.LayoutParams(dp(90), dp(6)));
+        statusProgress.setVisibility(View.GONE);
+        statusRow.addView(statusBar);
+        statusRow.addView(statusProgress);
+        statusRetry = new Button(this);
+        statusRetry.setText("Tentar de novo");
+        statusRetry.setAllCaps(false);
+        statusRetry.setTextSize(12);
+        statusRetry.setVisibility(View.GONE);
+        statusRetry.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                statusRetry.setVisibility(View.GONE);
+                syncNow();
+            }
+        });
+        statusRow.addView(statusRetry);
+        root.addView(statusRow);
+
+        content = new FrameLayout(this);
+        content.setLayoutParams(new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+        root.addView(content);
+
+        // navegacao inferior
+        LinearLayout tabs = new LinearLayout(this);
+        tabs.setOrientation(LinearLayout.HORIZONTAL);
+        tabs.setBackgroundColor(SURFACE);
+        tabs.setPadding(dp(6), dp(6), dp(6), dp(8));
+        tabHome = tabButton("⌂\nInício", "home");
+        tabCategories = tabButton("▦\nCategorias", "categories");
+        tabUpdates = tabButton("↻\nAtualizações", "updates");
+        tabSettings = tabButton("⚙\nAjustes", "settings");
+        tabs.addView(tabHome);
+        tabs.addView(tabCategories);
+        tabs.addView(tabUpdates);
+        tabs.addView(tabSettings);
+        root.addView(tabs);
+        return root;
+    }
+
+    private Button tabButton(final String label, final String tab) {
+        Button b = new Button(this);
+        b.setText(label);
+        b.setAllCaps(false);
+        b.setTextSize(12);
+        b.setLayoutParams(new LinearLayout.LayoutParams(0, dp(56), 1f));
+        b.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                detailEntry = null;
+                listPageTitle = null;
+                listPageCategory = null;
+                listPageSection = null;
+                showTab(tab);
+            }
+        });
+        return b;
+    }
+
+    private void paintTabs() {
+        if (tabHome == null) return;
+        paintTab(tabHome, "home".equals(currentTab), 0);
+        paintTab(tabCategories, "categories".equals(currentTab), 1);
+        paintTab(tabUpdates, "updates".equals(currentTab), 2);
+        paintTab(tabSettings, "settings".equals(currentTab), 3);
+        tabUpdates.setText(updatesCount > 0
+                ? "↻\nAtualizações (" + updatesCount + ")" : "↻\nAtualizações");
+    }
+
+    private void paintTab(Button b, boolean active, int facet) {
+        GradientDrawable bgd = new GradientDrawable();
+        bgd.setCornerRadius(dp(12));
+        bgd.setColor(active ? ACCENT_SOFT : Color.TRANSPARENT);
+        if (active) bgd.setStroke(dp(2), FACETS[facet]);
+        b.setBackground(bgd);
+        b.setTextColor(active ? FACETS_DARK[facet] : MUTED);
+        b.setTypeface(active ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
+    }
+
+    private void showTab(String tab) {
+        currentTab = tab;
+        paintTabs();
+        if ("home".equals(tab)) showHome();
+        else if ("categories".equals(tab)) showCategories();
+        else if ("updates".equals(tab)) showUpdates();
+        else showSettings();
+    }
+
+    /** Reconstroi a tela atual (sem detalhe) apos dados novos chegarem. */
+    private void refreshCurrent() {
+        if (detailEntry != null) return;
+        if (listPageTitle != null) { showListPage(); return; }
+        showTab(currentTab);
+    }
+
+    private void setStatus(final String message, final int percent) {
+        lastStatus = message;
+        lastStatusPercent = percent;
+        main.post(new Runnable() {
+            @Override public void run() {
+                if (statusBar == null) return;
+                statusBar.setText(message);
+                if (percent >= 0) {
+                    statusProgress.setVisibility(View.VISIBLE);
+                    statusProgress.setIndeterminate(false);
+                    statusProgress.setProgress(percent);
+                } else if (percent == -1) {
+                    statusProgress.setVisibility(View.VISIBLE);
+                    statusProgress.setIndeterminate(true);
+                } else {
+                    statusProgress.setVisibility(View.GONE);
+                }
+            }
+        });
+    }
+
+    // ---------------- inicio: secoes de catalogo ----------------
+    private void showHome() {
+        if (!query.trim().isEmpty()) { showSearchResults(); return; }
+        ScrollView scroll = new ScrollView(this);
+        homeScroll = scroll;
+        LinearLayout page = new LinearLayout(this);
+        page.setOrientation(LinearLayout.VERTICAL);
+        page.setPadding(0, dp(6), 0, dp(16));
+        scroll.addView(page);
+
+        if (store.apps.isEmpty()) {
+            TextView empty = text(syncing
+                    ? "Baixando o catálogo aos poucos…\nOs apps vão aparecendo aqui."
+                    : "Catálogo vazio. Toque em Tentar de novo ou sincronize nos Ajustes.",
+                    15, MUTED, false);
+            empty.setGravity(Gravity.CENTER);
+            empty.setPadding(dp(24), dp(48), dp(24), dp(24));
+            page.addView(empty);
+            content.removeAllViews();
+            content.addView(scroll);
+            return;
+        }
+
+        addShelf(page, "Atualizados recentemente", "recent", topRecent(12));
+        addShelf(page, "Novidades", "new", topNew(12));
+        Map<String, List<AppEntry>> byShelf = shelfApps();
+        for (String[] shelf : SHELVES) {
+            List<AppEntry> apps = byShelf.get(shelf[0]);
+            if (apps != null && apps.size() >= 4) {
+                addShelfCategory(page, shelf[1], shelf[0], apps);
+            }
+        }
+
+        content.removeAllViews();
+        content.addView(scroll);
+    }
+
+    private List<AppEntry> topRecent(int limit) {
+        // store.apps ja vem ordenado por lastUpdated desc
+        return new ArrayList<>(store.apps.subList(0, Math.min(limit, store.apps.size())));
+    }
+
+    private List<AppEntry> topNew(int limit) {
+        if (novidadesCache == null || novidadesCacheSize != store.apps.size()) {
+            List<AppEntry> copy = new ArrayList<>(store.apps);
+            Collections.sort(copy, new Comparator<AppEntry>() {
+                @Override public int compare(AppEntry a, AppEntry b) {
+                    return Long.compare(b.added, a.added);
+                }
+            });
+            novidadesCache = copy;
+            novidadesCacheSize = store.apps.size();
+        }
+        return new ArrayList<>(novidadesCache.subList(0, Math.min(limit, novidadesCache.size())));
+    }
+
+    private Map<String, List<AppEntry>> shelfApps() {
+        Map<String, List<AppEntry>> out = new HashMap<>();
+        for (String[] shelf : SHELVES) out.put(shelf[0], new ArrayList<AppEntry>());
+        for (AppEntry e : store.apps) {
+            for (String[] shelf : SHELVES) {
+                List<AppEntry> list = out.get(shelf[0]);
+                if (list.size() < 12 && e.categories.contains(shelf[0])) list.add(e);
+            }
+        }
+        return out;
+    }
+
+    private void addShelf(LinearLayout page, final String title, final String section,
+                          List<AppEntry> apps) {
+        if (apps.isEmpty()) return;
+        page.addView(shelfHeader(title, new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                listPageTitle = title;
+                listPageSection = section;
+                listPageCategory = null;
+                showListPage();
+            }
+        }));
+        page.addView(shelfRow(apps));
+    }
+
+    private void addShelfCategory(LinearLayout page, final String title, final String category,
+                                  List<AppEntry> apps) {
+        page.addView(shelfHeader(title, new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                listPageTitle = title;
+                listPageCategory = category;
+                listPageSection = null;
+                showListPage();
+            }
+        }));
+        page.addView(shelfRow(apps));
+    }
+
+    private View shelfHeader(String title, View.OnClickListener seeAll) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(dp(16), dp(16), dp(10), dp(8));
+        View bar = new View(this);
+        bar.setBackgroundColor(FACETS[Math.abs(title.hashCode()) % FACETS.length]);
+        LinearLayout.LayoutParams barLp = new LinearLayout.LayoutParams(dp(4), dp(20));
+        barLp.setMargins(0, 0, dp(8), 0);
+        bar.setLayoutParams(barLp);
+        row.addView(bar);
+        TextView t = text(title, 17, TEXT, true);
+        t.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        row.addView(t);
+        Button all = new Button(this);
+        all.setText("Ver tudo ›");
+        all.setAllCaps(false);
+        all.setTextSize(13);
+        all.setTextColor(BLUE_DARK);
+        all.setBackgroundColor(Color.TRANSPARENT);
+        all.setOnClickListener(seeAll);
+        row.addView(all);
+        return row;
+    }
+
+    private View shelfRow(List<AppEntry> apps) {
+        HorizontalScrollView hsv = new HorizontalScrollView(this);
+        hsv.setHorizontalScrollBarEnabled(false);
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setPadding(dp(12), 0, dp(12), dp(4));
+        for (final AppEntry e : apps) row.addView(appCard(e));
+        hsv.addView(row);
+        return hsv;
+    }
+
+    private View appCard(final AppEntry e) {
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setPadding(dp(12), dp(12), dp(12), dp(12));
+        GradientDrawable bgd = new GradientDrawable();
+        bgd.setCornerRadius(dp(16));
+        bgd.setColor(SURFACE);
+        bgd.setStroke(1, BORDER);
+        card.setBackground(bgd);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(138), dp(196));
+        lp.setMargins(dp(4), dp(2), dp(4), dp(6));
+        card.setLayoutParams(lp);
+
+        ImageView icon = new ImageView(this);
+        icon.setLayoutParams(new LinearLayout.LayoutParams(dp(56), dp(56)));
+        icon.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        icons.load(e, icon);
+        card.addView(icon);
+
+        TextView name = text(e.displayName(), 14, TEXT, true);
+        name.setMaxLines(2);
+        name.setPadding(0, dp(8), 0, 0);
+        card.addView(name);
+        TextView summary = text(e.summary.isEmpty() ? e.packageName : e.summary, 11, MUTED, false);
+        summary.setMaxLines(2);
+        card.addView(summary);
+        TextView meta = text("v" + e.versionName + " • " + AppEntry.formatSize(e.size), 11, MUTED, false);
+        meta.setSingleLine(true);
+        meta.setPadding(0, dp(4), 0, 0);
+        card.addView(meta);
+
+        Long installed = installedVersions.get(e.packageName);
+        if (installed != null) {
+            boolean update = e.isUpdateFor(installed);
+            TextView badge = text(update ? "Atualizar" : "Instalado", 10, update ? TEXT : Color.WHITE, true);
+            badge.setPadding(dp(7), dp(3), dp(7), dp(3));
+            GradientDrawable bb = new GradientDrawable();
+            bb.setCornerRadius(dp(999));
+            bb.setColor(update ? YELLOW : GREEN);
+            badge.setBackground(bb);
+            LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            blp.setMargins(0, dp(6), 0, 0);
+            badge.setLayoutParams(blp);
+            card.addView(badge);
+        }
+        card.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { showDetail(e); }
+        });
+        return card;
+    }
+
+    // ---------------- busca / lista completa ----------------
+    private void showSearchResults() {
+        String q = query.trim().toLowerCase(Locale.ROOT);
+        List<AppEntry> out = new ArrayList<>();
+        for (AppEntry e : store.apps) {
+            String hay = e.searchText;
+            if (hay == null || hay.isEmpty()) {
+                hay = (e.displayName() + " " + e.packageName + " " + e.summary)
+                        .toLowerCase(Locale.ROOT);
+            }
+            if (hay.contains(q)) out.add(e);
+        }
+        filtered = out;
+        showAppList(out.size() + " resultado(s) para “" + query.trim() + "”", false);
+    }
+
+    private void showListPage() {
+        List<AppEntry> out = new ArrayList<>();
+        if (listPageCategory != null) {
+            for (AppEntry e : store.apps) {
+                if (e.categories.contains(listPageCategory)) out.add(e);
+            }
+        } else if ("new".equals(listPageSection)) {
+            out = topNew(Math.min(300, store.apps.size()));
+        } else {
+            out = topRecent(Math.min(300, store.apps.size()));
+        }
+        filtered = out;
+        showAppList(listPageTitle + " • " + out.size() + " apps", true);
+    }
+
+    private void showAppList(String header, boolean withBack) {
+        LinearLayout page = new LinearLayout(this);
+        page.setOrientation(LinearLayout.VERTICAL);
+        if (withBack) {
+            LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            row.setGravity(Gravity.CENTER_VERTICAL);
+            row.setPadding(dp(8), dp(6), dp(16), dp(2));
+            Button back = secondaryButton("‹ Voltar");
+            back.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    listPageTitle = null;
+                    listPageCategory = null;
+                    listPageSection = null;
+                    showTab(currentTab);
+                }
+            });
+            row.addView(back);
+            page.addView(row);
+        }
+        listHeader = text(header, 13, MUTED, false);
+        listHeader.setPadding(dp(16), dp(6), dp(16), dp(6));
+        page.addView(listHeader);
+        if (filtered.isEmpty()) {
+            TextView empty = text(store.apps.isEmpty() && syncing
+                    ? "Baixando o catálogo aos poucos… os apps vão aparecendo aqui."
+                    : "Nenhum app encontrado.", 14, MUTED, false);
+            empty.setGravity(Gravity.CENTER);
+            empty.setPadding(dp(24), dp(40), dp(24), dp(24));
+            page.addView(empty);
+        }
+        listView = new ListView(this);
+        listView.setDivider(null);
+        listView.setDividerHeight(0);
+        listView.setPadding(dp(10), 0, dp(10), dp(10));
+        listView.setClipToPadding(false);
+        adapter = new AppAdapter();
+        listView.setAdapter(adapter);
+        listView.setOnItemClickListener(new AdapterView.OnItemClickListener() {
+            @Override public void onItemClick(AdapterView<?> parent, View view, int pos, long id) {
+                showDetail(filtered.get(pos));
+            }
+        });
+        page.addView(listView, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+        content.removeAllViews();
+        content.addView(page);
+    }
+
+    // ---------------- categorias ----------------
+    private void showCategories() {
+        ScrollView scroll = new ScrollView(this);
+        LinearLayout page = new LinearLayout(this);
+        page.setOrientation(LinearLayout.VERTICAL);
+        page.setPadding(dp(16), dp(12), dp(16), dp(16));
+        scroll.addView(page);
+        page.addView(text("Categorias", 20, TEXT, true));
+        TextView sub = text(store.apps.size() + " apps no catálogo", 13, MUTED, false);
+        sub.setPadding(0, dp(2), 0, dp(12));
+        page.addView(sub);
+
+        Map<String, Integer> counts = new HashMap<>();
+        for (AppEntry e : store.apps) {
+            for (String c : e.categories) {
+                Integer n = counts.get(c);
+                counts.put(c, n == null ? 1 : n + 1);
+            }
+        }
+        GridLayout grid = new GridLayout(this);
+        grid.setColumnCount(2);
+        int catIndex = 0;
+        for (final String[] cat : CATEGORIES) {
+            Integer n = counts.get(cat[0]);
+            if (n == null || n == 0) continue;
+            LinearLayout card = new LinearLayout(this);
+            card.setOrientation(LinearLayout.HORIZONTAL);
+            card.setGravity(Gravity.CENTER_VERTICAL);
+            card.setPadding(dp(12), dp(14), dp(12), dp(14));
+            GradientDrawable bgd = new GradientDrawable();
+            bgd.setCornerRadius(dp(16));
+            bgd.setColor(SURFACE);
+            bgd.setStroke(1, BORDER);
+            card.setBackground(bgd);
+            GridLayout.LayoutParams lp = new GridLayout.LayoutParams();
+            lp.width = 0;
+            lp.height = ViewGroup.LayoutParams.WRAP_CONTENT;
+            lp.columnSpec = GridLayout.spec(GridLayout.UNDEFINED, 1f);
+            lp.setMargins(dp(4), dp(4), dp(4), dp(4));
+            card.setLayoutParams(lp);
+
+            int facet = FACETS[catIndex++ % FACETS.length];
+            TextView initial = text(cat[1].substring(0, 1), 17,
+                    facet == YELLOW ? TEXT : Color.WHITE, true);
+            initial.setGravity(Gravity.CENTER);
+            GradientDrawable circle = new GradientDrawable();
+            circle.setShape(GradientDrawable.OVAL);
+            circle.setColor(facet);
+            initial.setBackground(circle);
+            initial.setLayoutParams(new LinearLayout.LayoutParams(dp(42), dp(42)));
+            card.addView(initial);
+
+            LinearLayout texts = new LinearLayout(this);
+            texts.setOrientation(LinearLayout.VERTICAL);
+            texts.setPadding(dp(10), 0, 0, 0);
+            TextView name = text(cat[1], 14, TEXT, true);
+            name.setMaxLines(2);
+            texts.addView(name);
+            texts.addView(text(n + " apps", 12, MUTED, false));
+            card.addView(texts);
+
+            final String category = cat[0];
+            final String title = cat[1];
+            card.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    listPageTitle = title;
+                    listPageCategory = category;
+                    listPageSection = null;
+                    showListPage();
+                }
+            });
+            grid.addView(card);
+        }
+        page.addView(grid);
+        content.removeAllViews();
+        content.addView(scroll);
+    }
+
+    // ---------------- atualizacoes ----------------
+    private void showUpdates() {
+        List<AppEntry> updates = computeUpdates();
+        updatesCount = updates.size();
+        paintTabs();
+        filtered = updates;
+        LinearLayout page = new LinearLayout(this);
+        page.setOrientation(LinearLayout.VERTICAL);
+        page.setPadding(dp(6), dp(8), dp(6), dp(8));
+        TextView head = text(updates.isEmpty()
+                ? "Nenhuma atualização disponível"
+                : updates.size() + " atualização(ões) disponível(is)", 18, TEXT, true);
+        head.setPadding(dp(10), dp(4), dp(10), 0);
+        page.addView(head);
+        TextView sub = text("Comparado com os apps instalados neste aparelho. "
+                + "Atualiza pelo método escolhido nos Ajustes ("
+                + (Store.INSTALL_SYSTEM.equals(store.installMethod())
+                        ? "instalador do celular" : "Shizuku") + ").", 13, MUTED, false);
+        sub.setPadding(dp(10), dp(4), dp(10), dp(8));
+        page.addView(sub);
+        listView = new ListView(this);
+        listView.setDivider(null);
+        listView.setDividerHeight(0);
+        listView.setPadding(dp(4), 0, dp(4), dp(10));
+        listView.setClipToPadding(false);
+        adapter = new AppAdapter();
+        listView.setAdapter(adapter);
+        listView.setOnItemClickListener(new AdapterView.OnItemClickListener() {
+            @Override public void onItemClick(AdapterView<?> parent, View view, int pos, long id) {
+                showDetail(filtered.get(pos));
+            }
+        });
+        page.addView(listView, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+        content.removeAllViews();
+        content.addView(page);
+    }
+
+    private List<AppEntry> computeUpdates() {
+        List<AppEntry> out = new ArrayList<>();
+        for (AppEntry e : store.apps) {
+            Long installed = installedVersions.get(e.packageName);
+            if (installed != null && e.isUpdateFor(installed)
+                    && e.compatibleWith(Build.VERSION.SDK_INT, Build.SUPPORTED_ABIS)) {
+                out.add(e);
+            }
+        }
+        return out;
+    }
+
+    // ---------------- ajustes ----------------
+    private void showSettings() {
+        ScrollView scroll = new ScrollView(this);
+        LinearLayout page = new LinearLayout(this);
+        page.setOrientation(LinearLayout.VERTICAL);
+        page.setPadding(dp(18), dp(14), dp(18), dp(18));
+        scroll.addView(page);
+
+        LinearLayout about = new LinearLayout(this);
+        about.setOrientation(LinearLayout.HORIZONTAL);
+        about.setGravity(Gravity.CENTER_VERTICAL);
+        ImageView logo = new ImageView(this);
+        logo.setImageResource(R.drawable.logo);
+        logo.setLayoutParams(new LinearLayout.LayoutParams(dp(56), dp(56)));
+        about.addView(logo);
+        LinearLayout aboutTexts = new LinearLayout(this);
+        aboutTexts.setOrientation(LinearLayout.VERTICAL);
+        aboutTexts.setPadding(dp(12), 0, 0, 0);
+        aboutTexts.addView(text(APP_NAME + " " + APP_VERSION, 18, TEXT, true));
+        aboutTexts.addView(text("Catálogo dos repositórios F-Droid, download com "
+                + "verificação SHA-256 e instalação direta pelo Shizuku.", 12, MUTED, false));
+        about.addView(aboutTexts);
+        page.addView(about);
+
+        page.addView(sectionTitle("Tema"));
+        page.addView(choiceRow(
+                new String[]{"Claro", "Escuro", "Seguir o sistema"},
+                new String[]{Store.THEME_LIGHT, Store.THEME_DARK, Store.THEME_SYSTEM},
+                store.themeMode(),
+                new ChoiceListener() {
+                    @Override public void onChoice(String value) {
+                        store.setThemeMode(value);
+                        applyPalette(wantsDarkTheme());
+                        rebuildUi();
+                        toast("Tema aplicado");
+                    }
+                }));
+
+        page.addView(sectionTitle("Método de instalação"));
+        page.addView(text("Como a loja instala e atualiza apps. Dá para usar o "
+                + "outro método em um app específico pelo botão secundário "
+                + "na página dele.", 13, MUTED, false));
+        page.addView(choiceRow(
+                new String[]{"Shizuku", "Instalador do celular"},
+                new String[]{Store.INSTALL_SHIZUKU, Store.INSTALL_SYSTEM},
+                store.installMethod(),
+                new ChoiceListener() {
+                    @Override public void onChoice(String value) {
+                        store.setInstallMethod(value);
+                        showSettings();
+                    }
+                }));
+        if (Store.INSTALL_SYSTEM.equals(store.installMethod())) {
+            TextView warn = text("Atenção: o instalador do celular é o caminho "
+                    + "normal do Android. Em aparelhos com trava de FRP ativa, "
+                    + "ele pode recusar a instalação — nesse caso, volte para "
+                    + "o Shizuku.", 13, WARN, false);
+            warn.setPadding(0, dp(4), 0, dp(4));
+            page.addView(warn);
+        }
+
+        page.addView(sectionTitle("Shizuku"));
+        page.addView(text(ShizukuInstaller.statusText(), 14, TEXT, false));
+        Button perm = primaryButton("Autorizar no Shizuku");
+        perm.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                if (!ShizukuInstaller.isAvailable()) {
+                    toast("Shizuku não está ativo. Abra o Shizuku e inicie o serviço.");
+                    return;
+                }
+                ShizukuInstaller.requestPermission(new ShizukuInstaller.PermissionCallback() {
+                    @Override public void onResult(final boolean granted) {
+                        main.post(new Runnable() {
+                            @Override public void run() {
+                                toast(granted ? "Shizuku autorizado" : "Permissão negada no Shizuku");
+                                showSettings();
+                            }
+                        });
+                    }
+                });
+            }
+        });
+        page.addView(perm);
+
+        page.addView(sectionTitle("Lojas e repositórios"));
+        page.addView(text("Ligue as lojas que quiser. Cada uma baixa seu catálogo "
+                + "aos poucos e os apps mostram de qual loja vieram.", 13, MUTED, false));
+        int repoIndex = 0;
+        for (final Store.Repo repo : store.allRepos()) {
+            LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            row.setGravity(Gravity.CENTER_VERTICAL);
+            row.setPadding(dp(12), dp(10), dp(12), dp(10));
+            GradientDrawable card = new GradientDrawable();
+            card.setCornerRadius(dp(14));
+            card.setColor(SURFACE);
+            card.setStroke(1, BORDER);
+            row.setBackground(card);
+            LinearLayout.LayoutParams rowLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            rowLp.setMargins(0, dp(4), 0, dp(4));
+            row.setLayoutParams(rowLp);
+
+            View dot = new View(this);
+            GradientDrawable dotBg = new GradientDrawable();
+            dotBg.setShape(GradientDrawable.OVAL);
+            dotBg.setColor(FACETS[repoIndex++ % FACETS.length]);
+            dot.setBackground(dotBg);
+            LinearLayout.LayoutParams dotLp = new LinearLayout.LayoutParams(dp(12), dp(12));
+            dotLp.setMargins(0, 0, dp(10), 0);
+            dot.setLayoutParams(dotLp);
+            row.addView(dot);
+
+            LinearLayout texts = new LinearLayout(this);
+            texts.setOrientation(LinearLayout.VERTICAL);
+            texts.setLayoutParams(new LinearLayout.LayoutParams(0,
+                    ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+            texts.addView(text(repo.name, 15, TEXT, true));
+            texts.addView(text(repo.description, 12, MUTED, false));
+            int count = store.repoCount(repo);
+            long repoSync = store.repoLastSync(repo);
+            String meta = count >= 0 ? count + " apps" : "ainda não sincronizada";
+            if (repoSync > 0) meta += " • " + formatDate(repoSync);
+            if (repo.custom) meta += " • personalizada";
+            texts.addView(text(meta, 11, BLUE_DARK, false));
+            String repoError = store.repoError(repo);
+            if (repoError != null && !repoError.isEmpty()) {
+                texts.addView(text("Última sincronização falhou: " + repoError, 11, WARN, false));
+            }
+            if (repo.custom && !repo.fingerprint.isEmpty()) {
+                texts.addView(text("Fingerprint: "
+                        + repo.fingerprint.substring(0, Math.min(16, repo.fingerprint.length()))
+                        + "… (registrada; downloads conferidos por SHA-256)", 11, MUTED, false));
+            }
+            row.addView(texts);
+
+            Switch sw = new Switch(this);
+            sw.setChecked(store.repoEnabled(repo));
+            sw.setThumbTintList(android.content.res.ColorStateList.valueOf(ACCENT_DARK));
+            sw.setOnCheckedChangeListener(new android.widget.CompoundButton.OnCheckedChangeListener() {
+                @Override public void onCheckedChanged(android.widget.CompoundButton b, boolean checked) {
+                    store.setRepoEnabled(repo, checked);
+                    toast(checked ? repo.name + " ativada. Baixando aos poucos…"
+                            : repo.name + " desativada. Sincronizando…");
+                    syncNow();
+                }
+            });
+            row.addView(sw);
+            page.addView(row);
+            if (repo.custom) {
+                Button remove = secondaryButton("Remover " + repo.name);
+                remove.setOnClickListener(new View.OnClickListener() {
+                    @Override public void onClick(View v) {
+                        dialog()
+                                .setTitle("Remover loja?")
+                                .setMessage("Remover \u201C" + repo.name + "\u201D ("
+                                        + repo.base + ")? Os apps dela saem do "
+                                        + "catálogo na próxima sincronização. "
+                                        + "Nada é desinstalado.")
+                                .setPositiveButton("Remover", new DialogInterface.OnClickListener() {
+                                    @Override public void onClick(DialogInterface d, int w) {
+                                        store.removeCustomRepo(repo);
+                                        toast(repo.name + " removida");
+                                        showSettings();
+                                        syncNow();
+                                    }
+                                })
+                                .setNegativeButton("Cancelar", null)
+                                .show();
+                    }
+                });
+                page.addView(remove);
+            }
+        }
+
+        Button addRepo = primaryButton("Adicionar loja personalizada");
+        addRepo.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { showAddRepoDialog(); }
+        });
+        page.addView(addRepo);
+        page.addView(text("Qualquer repositório no formato F-Droid, por HTTPS. "
+                + "Ex.: https://exemplo.org/fdroid/repo ou a URL com "
+                + "?fingerprint=… que a loja divulga.", 12, MUTED, false));
+
+        String last = store.lastSync > 0
+                ? new SimpleDateFormat("dd/MM/yyyy HH:mm", Locale.forLanguageTag("pt-BR"))
+                        .format(new Date(store.lastSync))
+                : "nunca";
+        page.addView(text("Última sincronização: " + last + " • " + store.apps.size() + " apps",
+                13, MUTED, false));
+
+        Button sync = primaryButton("Sincronizar agora");
+        sync.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { syncNow(); }
+        });
+        page.addView(sync);
+
+        Button clear = secondaryButton("Limpar cache");
+        clear.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                dialog()
+                        .setTitle("Limpar cache?")
+                        .setMessage("Apaga o catálogo, ícones e APKs baixados. "
+                                + "Na próxima abertura a loja sincroniza de novo.")
+                        .setPositiveButton("Limpar", new DialogInterface.OnClickListener() {
+                            @Override public void onClick(DialogInterface d, int w) {
+                                bg.execute(new Runnable() {
+                                    @Override public void run() {
+                                        store.clearCache();
+                                        main.post(new Runnable() {
+                                            @Override public void run() {
+                                                toast("Cache limpo");
+                                                showSettings();
+                                                syncNow();
+                                            }
+                                        });
+                                    }
+                                });
+                            }
+                        })
+                        .setNegativeButton("Cancelar", null)
+                        .show();
+            }
+        });
+        page.addView(clear);
+
+        String lastError = LojaApp.readError(this);
+        if (lastError != null) {
+            page.addView(sectionTitle("Último erro registrado"));
+            TextView err = text(lastError.length() > 1200
+                    ? lastError.substring(0, 1200) + "…" : lastError, 11, WARN, false);
+            err.setTextIsSelectable(true);
+            page.addView(err);
+        }
+
+        content.removeAllViews();
+        content.addView(scroll);
+    }
+
+    private interface ChoiceListener { void onChoice(String value); }
+
+    /** Fileira de opcoes selecionaveis (tema, metodo de instalacao). */
+    private View choiceRow(String[] labels, final String[] values, String current,
+                           final ChoiceListener listener) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setPadding(0, dp(6), 0, dp(6));
+        for (int i = 0; i < labels.length; i++) {
+            final String value = values[i];
+            boolean active = value.equals(current);
+            Button b = new Button(this);
+            b.setText(labels[i]);
+            b.setAllCaps(false);
+            b.setTextSize(13);
+            b.setTextColor(active ? Color.WHITE : TEXT);
+            b.setTypeface(active ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
+            GradientDrawable d = new GradientDrawable();
+            d.setCornerRadius(dp(999));
+            d.setColor(active ? ACCENT : SURFACE);
+            d.setStroke(dp(1), active ? ACCENT : BORDER);
+            b.setBackground(d);
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                    0, dp(44), 1f);
+            lp.setMargins(i == 0 ? 0 : dp(6), 0, 0, 0);
+            b.setLayoutParams(lp);
+            b.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) { listener.onChoice(value); }
+            });
+            row.addView(b);
+        }
+        return row;
+    }
+
+    private void showAddRepoDialog() {
+        LinearLayout form = new LinearLayout(this);
+        form.setOrientation(LinearLayout.VERTICAL);
+        form.setPadding(dp(20), dp(8), dp(20), 0);
+        final EditText nameInput = new EditText(this);
+        nameInput.setHint("Nome da loja (opcional)");
+        nameInput.setSingleLine(true);
+        nameInput.setTextColor(TEXT);
+        nameInput.setHintTextColor(MUTED);
+        form.addView(nameInput);
+        final EditText urlInput = new EditText(this);
+        urlInput.setHint("https://exemplo.org/fdroid/repo");
+        urlInput.setSingleLine(true);
+        urlInput.setTextColor(TEXT);
+        urlInput.setHintTextColor(MUTED);
+        urlInput.setInputType(android.text.InputType.TYPE_CLASS_TEXT
+                | android.text.InputType.TYPE_TEXT_VARIATION_URI);
+        form.addView(urlInput);
+        TextView note = text("Só HTTPS. Ao adicionar, a loja baixa o índice "
+                + "aos poucos para conferir e contar os apps.", 12, MUTED, false);
+        note.setPadding(0, dp(8), 0, 0);
+        form.addView(note);
+        dialog()
+                .setTitle("Adicionar loja personalizada")
+                .setView(form)
+                .setPositiveButton("Adicionar", new DialogInterface.OnClickListener() {
+                    @Override public void onClick(DialogInterface d, int w) {
+                        try {
+                            Store.Repo repo = store.addCustomRepo(
+                                    nameInput.getText().toString(),
+                                    urlInput.getText().toString());
+                            toast(repo.name + " adicionada. Baixando o catálogo aos poucos…");
+                            showSettings();
+                            syncNow();
+                        } catch (IllegalArgumentException ex) {
+                            dialog()
+                                    .setTitle("Não deu para adicionar")
+                                    .setMessage(ex.getMessage())
+                                    .setPositiveButton("Entendi", null)
+                                    .show();
+                        }
+                    }
+                })
+                .setNegativeButton("Cancelar", null)
+                .show();
+    }
+
+    // ---------------- detalhe ----------------
+    private void showDetail(final AppEntry e) {
+        detailEntry = e;
+        ScrollView scroll = new ScrollView(this);
+        LinearLayout page = new LinearLayout(this);
+        page.setOrientation(LinearLayout.VERTICAL);
+        page.setPadding(dp(18), dp(10), dp(18), dp(20));
+        scroll.addView(page);
+
+        Button back = secondaryButton("‹ Voltar");
+        back.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                detailEntry = null;
+                refreshCurrent();
+            }
+        });
+        page.addView(back);
+
+        // cabecalho estilo loja
+        LinearLayout top = new LinearLayout(this);
+        top.setOrientation(LinearLayout.HORIZONTAL);
+        top.setGravity(Gravity.CENTER_VERTICAL);
+        top.setPadding(0, dp(12), 0, dp(6));
+        ImageView icon = new ImageView(this);
+        icon.setLayoutParams(new LinearLayout.LayoutParams(dp(84), dp(84)));
+        icon.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        icons.load(e, icon);
+        top.addView(icon);
+        LinearLayout names = new LinearLayout(this);
+        names.setOrientation(LinearLayout.VERTICAL);
+        names.setPadding(dp(14), 0, 0, 0);
+        names.addView(text(e.displayName(), 22, TEXT, true));
+        if (!e.author.isEmpty()) names.addView(text(e.author, 13, BLUE_DARK, true));
+        if (!e.summary.isEmpty()) names.addView(text(e.summary, 14, MUTED, false));
+        top.addView(names);
+        page.addView(top);
+
+        Long installed = installedVersions.get(e.packageName);
+        boolean compatible = e.compatibleWith(Build.VERSION.SDK_INT, Build.SUPPORTED_ABIS);
+
+        final ProgressBar progress = new ProgressBar(this, null,
+                android.R.attr.progressBarStyleHorizontal);
+        progress.setMax(100);
+        progress.setVisibility(View.GONE);
+        page.addView(progress);
+        final TextView progressLabel = text("", 12, MUTED, false);
+        page.addView(progressLabel);
+
+        if (installed != null && !e.isUpdateFor(installed)) {
+            Button open = primaryButton("Abrir app");
+            open.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) { openApp(e.packageName); }
+            });
+            page.addView(open);
+            page.addView(text("Já instalado na versão mais recente do catálogo.", 13, MUTED, false));
+        } else if (!e.hasApk()) {
+            page.addView(text("Este app ainda está chegando no catálogo. "
+                    + "Aguarde a sincronização terminar para instalar.", 14, MUTED, false));
+        } else {
+            final boolean systemMethod = Store.INSTALL_SYSTEM.equals(store.installMethod());
+            String verb = installed != null ? "Atualizar" : "Instalar";
+            Button install = primaryButton(verb + (systemMethod
+                    ? " pelo instalador do celular" : " pelo Shizuku"));
+            install.setEnabled(compatible && !installing);
+            install.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    installFlow(e, progress, progressLabel, systemMethod);
+                }
+            });
+            page.addView(install);
+            Button other = secondaryButton(systemMethod
+                    ? "Usar o Shizuku desta vez" : "Usar o instalador do celular desta vez");
+            other.setEnabled(compatible && !installing);
+            other.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    installFlow(e, progress, progressLabel, !systemMethod);
+                }
+            });
+            page.addView(other);
+            if (systemMethod) {
+                TextView warn = text("O instalador do celular é o caminho normal "
+                        + "do Android e pode recusar em aparelho com trava de FRP. "
+                        + "Se recusar, use o Shizuku.", 12, WARN, false);
+                warn.setPadding(0, dp(4), 0, 0);
+                page.addView(warn);
+            }
+        }
+        if (!compatible) {
+            TextView warn = text("Este app não é compatível com este aparelho "
+                    + "(Android ou arquitetura).", 14, WARN, true);
+            warn.setPadding(0, dp(6), 0, 0);
+            page.addView(warn);
+        }
+
+        // informacoes
+        page.addView(sectionTitle("Informações"));
+        LinearLayout info = new LinearLayout(this);
+        info.setOrientation(LinearLayout.VERTICAL);
+        GradientDrawable infoBg = new GradientDrawable();
+        infoBg.setCornerRadius(dp(14));
+        infoBg.setColor(SURFACE);
+        infoBg.setStroke(1, BORDER);
+        info.setBackground(infoBg);
+        info.setPadding(dp(14), dp(10), dp(14), dp(10));
+        info.addView(infoRow("Versão", e.versionName + " (" + e.versionCode + ")"));
+        info.addView(infoRow("Tamanho", AppEntry.formatSize(e.size)));
+        if (!e.license.isEmpty()) info.addView(infoRow("Licença", e.license));
+        info.addView(infoRow("Repositório", e.repoName));
+        if (e.minSdk > 0) info.addView(infoRow("Android mínimo", "API " + e.minSdk));
+        if (e.lastUpdated > 0) info.addView(infoRow("Atualizado em", formatDate(e.lastUpdated)));
+        if (installed != null) info.addView(infoRow("Instalado", "código " + installed));
+        info.addView(infoRow("Pacote", e.packageName));
+        page.addView(info);
+
+        if (e.whatsNew != null && !e.whatsNew.trim().isEmpty()) {
+            page.addView(sectionTitle("O que há de novo"));
+            page.addView(text(AppEntry.stripHtml(e.whatsNew), 14, TEXT, false));
+        }
+        if (!e.description.isEmpty()) {
+            page.addView(sectionTitle("Descrição"));
+            page.addView(text(AppEntry.stripHtml(e.description), 14, TEXT, false));
+        }
+        if (!e.permissions.isEmpty()) {
+            page.addView(sectionTitle("Permissões (" + e.permissions.size() + ")"));
+            StringBuilder sb = new StringBuilder();
+            for (String p : e.permissions) sb.append("• ").append(prettyPermission(p)).append("\n");
+            page.addView(text(sb.toString().trim(), 12, MUTED, false));
+        }
+
+        content.removeAllViews();
+        content.addView(scroll);
+    }
+
+    private View infoRow(String label, String value) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setPadding(0, dp(4), 0, dp(4));
+        TextView l = text(label, 13, MUTED, false);
+        l.setLayoutParams(new LinearLayout.LayoutParams(dp(130), ViewGroup.LayoutParams.WRAP_CONTENT));
+        row.addView(l);
+        TextView v = text(value, 13, TEXT, false);
+        v.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        row.addView(v);
+        return row;
+    }
+
+    private String formatDate(long millis) {
+        return new SimpleDateFormat("dd/MM/yyyy", Locale.forLanguageTag("pt-BR"))
+                .format(new Date(millis));
+    }
+
+    private String prettyPermission(String p) {
+        String prefix = "android.permission.";
+        return p.startsWith(prefix) ? p.substring(prefix.length()) : p;
+    }
+
+    private void openApp(String pkg) {
+        Intent intent = getPackageManager().getLaunchIntentForPackage(pkg);
+        if (intent == null) toast("Este app não tem tela inicial para abrir");
+        else startActivity(intent);
+    }
+
+    // ---------------- sincronizar / instalar ----------------
+    private void syncNow() {
+        if (syncing) return;
+        syncing = true;
+        if (statusRetry != null) statusRetry.setVisibility(View.GONE);
+        bg.execute(new Runnable() {
+            @Override public void run() {
+                try {
+                    store.sync(new Store.Progress() {
+                        @Override public void onStatus(String message, int percent) {
+                            setStatus(message, percent);
+                        }
+                    }, new Store.PartialListener() {
+                        @Override public void onPartial(final int count) {
+                            long now = System.currentTimeMillis();
+                            if (now - lastPartialUi < 700) return;
+                            lastPartialUi = now;
+                            main.post(new Runnable() {
+                                @Override public void run() {
+                                    // secoes vao populando aos poucos, sem
+                                    // resetar a rolagem de quem ja esta navegando
+                                    boolean browsing = "home".equals(currentTab)
+                                            && query.trim().isEmpty() && listPageTitle == null
+                                            && homeScroll != null && homeScroll.getScrollY() > dp(80);
+                                    if (detailEntry == null && !browsing) refreshCurrent();
+                                }
+                            });
+                        }
+                    });
+                    main.post(new Runnable() {
+                        @Override public void run() {
+                            syncing = false;
+                            novidadesCache = null;
+                            refreshInstalledAsync(true);
+                            refreshCurrent();
+                            updatesCount = computeUpdates().size();
+                            paintTabs();
+                            setStatus(store.apps.size() + " apps no catálogo"
+                                    + (updatesCount > 0 ? " \u2022 " + updatesCount + " atualização(ões)" : ""), -2);
+                        }
+                    });
+                } catch (final Throwable ex) {
+                    main.post(new Runnable() {
+                        @Override public void run() {
+                            syncing = false;
+                            String msg = ex.getMessage() != null
+                                    ? ex.getMessage() : ex.getClass().getSimpleName();
+                            setStatus("Falha ao sincronizar: " + msg, -2);
+                            if (statusRetry != null) statusRetry.setVisibility(View.VISIBLE);
+                            refreshCurrent();
+                        }
+                    });
+                }
+            }
+        });
+    }
+
+    private void installFlow(final AppEntry e, final ProgressBar progress,
+                             final TextView progressLabel, final boolean systemMethod) {
+        if (installing) return;
+        if (systemMethod) {
+            installFlowSystem(e, progress, progressLabel);
+            return;
+        }
+        if (!ShizukuInstaller.isAvailable()) {
+            dialog()
+                    .setTitle("Shizuku não está ativo")
+                    .setMessage("Abra o Shizuku, inicie o serviço e tente de novo. "
+                            + "Ou instale desta vez pelo instalador do celular "
+                            + "(caminho normal do Android, que pode recusar em "
+                            + "aparelho com trava de FRP).")
+                    .setPositiveButton("Usar instalador do celular",
+                            new DialogInterface.OnClickListener() {
+                                @Override public void onClick(DialogInterface d, int w) {
+                                    installFlow(e, progress, progressLabel, true);
+                                }
+                            })
+                    .setNegativeButton("Entendi", null)
+                    .show();
+            return;
+        }
+        installing = true;
+        progress.setVisibility(View.VISIBLE);
+        progress.setIndeterminate(true);
+        progressLabel.setText("Pedindo autorização ao Shizuku…");
+        ShizukuInstaller.requestPermission(new ShizukuInstaller.PermissionCallback() {
+            @Override public void onResult(final boolean granted) {
+                main.post(new Runnable() {
+                    @Override public void run() {
+                        if (!granted) {
+                            installing = false;
+                            progress.setVisibility(View.GONE);
+                            progressLabel.setText("");
+                            toast("Permissão negada no Shizuku");
+                            return;
+                        }
+                        downloadAndInstall(e, progress, progressLabel);
+                    }
+                });
+            }
+        });
+    }
+
+    /** Instala pelo instalador do celular (caminho normal do Android). */
+    private void installFlowSystem(final AppEntry e, final ProgressBar progress,
+                                   final TextView progressLabel) {
+        if (Build.VERSION.SDK_INT >= 26 && !getPackageManager().canRequestPackageInstalls()) {
+            dialog()
+                    .setTitle("Permissão para instalar")
+                    .setMessage("Para usar o instalador do celular, o Android pede "
+                            + "que você autorize a " + APP_NAME + " a instalar apps. "
+                            + "Toque em \u201CAbrir configurações\u201D, ative a "
+                            + "permissão e volte para instalar. "
+                            + "Pelo Shizuku essa permissão não é necessária.")
+                    .setPositiveButton("Abrir configurações",
+                            new DialogInterface.OnClickListener() {
+                                @Override public void onClick(DialogInterface d, int w) {
+                                    try {
+                                        Intent intent = new Intent(
+                                                Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                                                Uri.parse("package:" + getPackageName()));
+                                        startActivity(intent);
+                                    } catch (Exception ex) {
+                                        toast("Não foi possível abrir as configurações");
+                                    }
+                                }
+                            })
+                    .setNegativeButton("Agora não", null)
+                    .show();
+            return;
+        }
+        installing = true;
+        progress.setVisibility(View.VISIBLE);
+        progress.setIndeterminate(true);
+        progressLabel.setText("Preparando download…");
+        bg.execute(new Runnable() {
+            @Override public void run() {
+                try {
+                    final File apk = store.downloadApk(e, new Store.Progress() {
+                        @Override public void onStatus(final String message, final int percent) {
+                            main.post(new Runnable() {
+                                @Override public void run() {
+                                    progressLabel.setText(message);
+                                    if (percent >= 0) {
+                                        progress.setIndeterminate(false);
+                                        progress.setProgress(percent);
+                                    }
+                                }
+                            });
+                        }
+                    });
+                    main.post(new Runnable() {
+                        @Override public void run() {
+                            installing = false;
+                            progress.setVisibility(View.GONE);
+                            progressLabel.setText("");
+                            openSystemInstaller(e, apk);
+                        }
+                    });
+                } catch (final Exception ex) {
+                    main.post(new Runnable() {
+                        @Override public void run() {
+                            installing = false;
+                            progress.setVisibility(View.GONE);
+                            progressLabel.setText("");
+                            dialog()
+                                    .setTitle("Falha no download")
+                                    .setMessage(String.valueOf(ex.getMessage()))
+                                    .setPositiveButton("Fechar", null)
+                                    .show();
+                        }
+                    });
+                }
+            }
+        });
+    }
+
+    private void openSystemInstaller(final AppEntry e, File apk) {
+        try {
+            Intent intent = new Intent(Intent.ACTION_VIEW);
+            intent.setDataAndType(ApkProvider.uriFor(apk.getName()),
+                    "application/vnd.android.package-archive");
+            intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            startActivity(intent);
+            toast("Abrindo o instalador do celular…");
+        } catch (Exception ex) {
+            dialog()
+                    .setTitle("Instalador do celular não abriu")
+                    .setMessage("O Android não abriu o instalador: "
+                            + ex.getClass().getSimpleName()
+                            + (ex.getMessage() != null ? " — " + ex.getMessage() : "")
+                            + "\n\nSe o aparelho tem trava de FRP ativa, esse "
+                            + "caminho pode ser recusado pelo sistema. "
+                            + "Tente pelo Shizuku.")
+                    .setPositiveButton("Fechar", null)
+                    .show();
+        }
+    }
+
+    private void downloadAndInstall(final AppEntry e, final ProgressBar progress,
+                                    final TextView progressLabel) {
+        bg.execute(new Runnable() {
+            @Override public void run() {
+                try {
+                    File apk = store.downloadApk(e, new Store.Progress() {
+                        @Override public void onStatus(final String message, final int percent) {
+                            main.post(new Runnable() {
+                                @Override public void run() {
+                                    progressLabel.setText(message);
+                                    if (percent >= 0) {
+                                        progress.setIndeterminate(false);
+                                        progress.setProgress(percent);
+                                    }
+                                }
+                            });
+                        }
+                    });
+                    main.post(new Runnable() {
+                        @Override public void run() {
+                            progress.setIndeterminate(true);
+                            progressLabel.setText("Instalando pelo Shizuku…");
+                        }
+                    });
+                    final String error = ShizukuInstaller.install(apk);
+                    main.post(new Runnable() {
+                        @Override public void run() {
+                            installing = false;
+                            progress.setVisibility(View.GONE);
+                            refreshInstalledAsync(true);
+                            if (error == null) {
+                                progressLabel.setText("");
+                                toast(e.displayName() + " instalado");
+                                showDetail(e);
+                            } else {
+                                progressLabel.setText("");
+                                dialog()
+                                        .setTitle("Não foi possível instalar")
+                                        .setMessage(error)
+                                        .setPositiveButton("Fechar", null)
+                                        .show();
+                            }
+                        }
+                    });
+                } catch (final Exception ex) {
+                    main.post(new Runnable() {
+                        @Override public void run() {
+                            installing = false;
+                            progress.setVisibility(View.GONE);
+                            progressLabel.setText("");
+                            dialog()
+                                    .setTitle("Falha no download")
+                                    .setMessage(String.valueOf(ex.getMessage()))
+                                    .setPositiveButton("Fechar", null)
+                                    .show();
+                        }
+                    });
+                }
+            }
+        });
+    }
+
+    // ---------------- instalados ----------------
+    private void refreshInstalledAsync(final boolean force) {
+        long now = System.currentTimeMillis();
+        if (refreshingInstalled) return;
+        if (!force && now - lastInstalledRefresh < 5000) return;
+        refreshingInstalled = true;
+        bg.execute(new Runnable() {
+            @Override public void run() {
+                Map<String, Long> versions = new HashMap<>();
+                try {
+                    PackageManager pm = getPackageManager();
+                    List<PackageInfo> pkgs = pm.getInstalledPackages(0);
+                    for (PackageInfo pi : pkgs) {
+                        long code = Build.VERSION.SDK_INT >= 28
+                                ? pi.getLongVersionCode() : pi.versionCode;
+                        versions.put(pi.packageName, code);
+                    }
+                } catch (Throwable ignored) { }
+                installedVersions = versions;
+                lastInstalledRefresh = System.currentTimeMillis();
+                refreshingInstalled = false;
+                main.post(new Runnable() {
+                    @Override public void run() {
+                        updatesCount = computeUpdates().size();
+                        paintTabs();
+                        if (detailEntry == null && adapter != null) {
+                            adapter.notifyDataSetChanged();
+                        }
+                    }
+                });
+            }
+        });
+    }
+
+    // ---------------- lista estilo catalogo ----------------
+    private class AppAdapter extends BaseAdapter {
+        @Override public int getCount() { return filtered.size(); }
+        @Override public Object getItem(int pos) { return filtered.get(pos); }
+        @Override public long getItemId(int pos) { return pos; }
+
+        @Override public View getView(int pos, View convert, ViewGroup parent) {
+            Row row;
+            if (convert == null) {
+                row = new Row();
+                LinearLayout layout = new LinearLayout(MainActivity.this);
+                layout.setOrientation(LinearLayout.HORIZONTAL);
+                layout.setGravity(Gravity.CENTER_VERTICAL);
+                layout.setPadding(dp(12), dp(10), dp(12), dp(10));
+                GradientDrawable card = new GradientDrawable();
+                card.setCornerRadius(dp(14));
+                card.setColor(SURFACE);
+                card.setStroke(1, BORDER);
+                layout.setBackground(card);
+                AbsListView.LayoutParams lp = new AbsListView.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                layout.setLayoutParams(lp);
+
+                row.icon = new ImageView(MainActivity.this);
+                row.icon.setLayoutParams(new LinearLayout.LayoutParams(dp(54), dp(54)));
+                row.icon.setScaleType(ImageView.ScaleType.FIT_CENTER);
+                layout.addView(row.icon);
+
+                LinearLayout texts = new LinearLayout(MainActivity.this);
+                texts.setOrientation(LinearLayout.VERTICAL);
+                texts.setPadding(dp(12), 0, dp(8), 0);
+                texts.setLayoutParams(new LinearLayout.LayoutParams(0,
+                        ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+                row.name = text("", 15, TEXT, true);
+                row.name.setSingleLine(true);
+                row.summary = text("", 12, MUTED, false);
+                row.summary.setMaxLines(2);
+                row.meta = text("", 11, MUTED, false);
+                texts.addView(row.name);
+                texts.addView(row.summary);
+                texts.addView(row.meta);
+                layout.addView(texts);
+
+                row.badge = text("", 11, Color.WHITE, true);
+                row.badge.setPadding(dp(8), dp(4), dp(8), dp(4));
+                layout.addView(row.badge);
+
+                LinearLayout wrapper = new LinearLayout(MainActivity.this);
+                wrapper.setOrientation(LinearLayout.VERTICAL);
+                wrapper.setPadding(0, dp(4), 0, dp(4));
+                wrapper.addView(layout);
+                wrapper.setTag(row);
+                convert = wrapper;
+            } else {
+                row = (Row) convert.getTag();
+            }
+            AppEntry e = filtered.get(pos);
+            row.name.setText(e.displayName());
+            row.summary.setText(e.summary.isEmpty() ? e.packageName : e.summary);
+            row.meta.setText("v" + e.versionName + " • " + AppEntry.formatSize(e.size)
+                    + " • " + e.repoName);
+            icons.load(e, row.icon);
+            Long installed = installedVersions.get(e.packageName);
+            if (installed != null && e.isUpdateFor(installed)) {
+                row.badge.setText("Atualizar");
+                row.badge.setTextColor(TEXT);
+                row.badge.setBackground(badgeBg(YELLOW));
+                row.badge.setVisibility(View.VISIBLE);
+            } else if (installed != null) {
+                row.badge.setText("Instalado");
+                row.badge.setTextColor(Color.WHITE);
+                row.badge.setBackground(badgeBg(GREEN_DARK));
+                row.badge.setVisibility(View.VISIBLE);
+            } else {
+                row.badge.setVisibility(View.GONE);
+            }
+            return convert;
+        }
+
+        private GradientDrawable badgeBg(int color) {
+            GradientDrawable d = new GradientDrawable();
+            d.setCornerRadius(dp(999));
+            d.setColor(color);
+            return d;
+        }
+
+        private class Row {
+            ImageView icon;
+            TextView name, summary, meta, badge;
+        }
+    }
+
+    // ---------------- utilidades de UI ----------------
+    private TextView text(String value, int sp, int color, boolean bold) {
+        TextView t = new TextView(this);
+        t.setText(value);
+        t.setTextSize(sp);
+        t.setTextColor(color);
+        if (bold) t.setTypeface(Typeface.DEFAULT_BOLD);
+        t.setLineSpacing(0, 1.15f);
+        return t;
+    }
+
+    private TextView sectionTitle(String value) {
+        TextView t = text(value, 16, TEXT, true);
+        t.setPadding(0, dp(20), 0, dp(8));
+        return t;
+    }
+
+    private Button primaryButton(String label) {
+        Button b = new Button(this);
+        b.setText(label);
+        b.setAllCaps(false);
+        b.setTextSize(15);
+        b.setTextColor(Color.WHITE);
+        GradientDrawable d = new GradientDrawable();
+        d.setCornerRadius(dp(12));
+        d.setColor(ACCENT);
+        b.setBackground(d);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(52));
+        lp.setMargins(0, dp(10), 0, dp(6));
+        b.setLayoutParams(lp);
+        return b;
+    }
+
+    private Button secondaryButton(String label) {
+        Button b = new Button(this);
+        b.setText(label);
+        b.setAllCaps(false);
+        b.setTextSize(14);
+        b.setTextColor(ACCENT_DARK);
+        GradientDrawable d = new GradientDrawable();
+        d.setCornerRadius(dp(12));
+        d.setColor(SURFACE);
+        d.setStroke(dp(1), ACCENT_DARK);
+        b.setBackground(d);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, dp(44));
+        lp.setMargins(0, dp(6), 0, dp(6));
+        b.setLayoutParams(lp);
+        return b;
+    }
+
+    private void toast(String message) {
+        Toast.makeText(this, message, Toast.LENGTH_LONG).show();
+    }
+
+    private int dp(int value) {
+        return Math.round(value * getResources().getDisplayMetrics().density);
+    }
+}
