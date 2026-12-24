@@ -1,0 +1,17 @@
+# Assinatura e segredos: nunca publicar
+*.keystore
+*.jks
+.keystore.pass
+*.pass
+.env
+
+# Build e artefatos
+build/
+*.apk
+*.apk.idsig
+*.aab
+
+# Caches e arquivos locais
+*.cache
+.DS_Store
+.idea/
