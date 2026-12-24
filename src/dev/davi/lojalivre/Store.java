@@ -32,7 +32,7 @@ import java.util.zip.GZIPInputStream;
 public class Store {
     public static final String FDROID_BASE = "https://f-droid.org/repo";
     public static final String IZZY_BASE = "https://apt.izzysoft.de/fdroid/repo";
-    private static final int CACHE_VERSION = 3;
+    private static final int CACHE_VERSION = 4;
 
     /** Uma loja/repositorio F-Droid dentro do app. */
     public static class Repo {
@@ -92,6 +92,9 @@ public class Store {
     private final SharedPreferences prefs;
     public List<AppEntry> apps = new ArrayList<>();
     public long lastSync = 0;
+    /** Sobe quando o catalogo e substituido; caches da interface usam. */
+    public volatile long appsVersion = 0;
+    private long lastPartialPublish = 0;
 
     public Store(Context context) {
         this.context = context.getApplicationContext();
@@ -125,6 +128,61 @@ public class Store {
     public String installMethod() { return prefs.getString("install_method", INSTALL_SHIZUKU); }
     public void setInstallMethod(String method) {
         prefs.edit().putString("install_method", method).apply();
+    }
+
+    // ---------- fonte GitHub + recomendacoes ----------
+    public boolean githubEnabled() { return prefs.getBoolean("github_enabled", true); }
+    public void setGithubEnabled(boolean v) {
+        prefs.edit().putBoolean("github_enabled", v).apply();
+    }
+    public int githubCount() { return prefs.getInt("count_github", -1); }
+    public long githubLastSync() { return prefs.getLong("sync_github", 0); }
+    public String githubError() { return prefs.getString("error_github", ""); }
+
+    public List<String> customGithubRepos() {
+        List<String> out = new ArrayList<>();
+        String raw = prefs.getString("custom_github", "");
+        if (raw != null) for (String line : raw.split("\n")) {
+            if (!line.trim().isEmpty()) out.add(line.trim());
+        }
+        return out;
+    }
+    public String addCustomGithubRepo(String input) {
+        String repo = GithubSource.parseRepoInput(input);
+        List<String> list = customGithubRepos();
+        for (String r : list) if (r.equalsIgnoreCase(repo)) {
+            throw new IllegalArgumentException("Esse repositorio ja esta na lista: " + r);
+        }
+        for (GithubSource.Project p : GithubSource.CURATED) {
+            if (p.repo.equalsIgnoreCase(repo)) {
+                throw new IllegalArgumentException(
+                        "Esse projeto ja vem na fonte GitHub: " + p.name);
+            }
+        }
+        list.add(repo);
+        prefs.edit().putString("custom_github", String.join("\n", list)).apply();
+        return repo;
+    }
+    public void removeCustomGithubRepo(String repo) {
+        List<String> list = customGithubRepos();
+        list.remove(repo);
+        prefs.edit().putString("custom_github", String.join("\n", list)).apply();
+    }
+
+    public boolean recommendationsEnabled() {
+        return prefs.getBoolean("reco_enabled", true);
+    }
+    public void setRecommendationsEnabled(boolean v) {
+        prefs.edit().putBoolean("reco_enabled", v).apply();
+    }
+    public Recommender loadRecommender() {
+        return Recommender.deserialize(prefs.getString("reco_signals", ""));
+    }
+    public void saveRecommender(Recommender r) {
+        prefs.edit().putString("reco_signals", r.serialize()).apply();
+    }
+    public void clearRecommender() {
+        prefs.edit().remove("reco_signals").apply();
     }
 
     // ---------- lojas personalizadas ----------
@@ -235,10 +293,15 @@ public class Store {
                 e.versionName = in.readUTF();
                 e.permissions = readList(in);
                 e.nativeCode = readList(in);
+                e.source = in.readUTF();
+                e.downloadUrl = in.readUTF();
+                e.iconDirect = in.readUTF();
+                e.githubRepo = in.readUTF();
                 e.prepareSearchText();
                 list.add(e);
             }
             apps = list;
+            appsVersion++;
             return !apps.isEmpty();
         } catch (Throwable e) {
             // cache corrompido nao pode travar a abertura: descarta e ressincroniza
@@ -280,6 +343,10 @@ public class Store {
                 out.writeUTF(safe(e.versionName));
                 writeList(out, e.permissions);
                 writeList(out, e.nativeCode);
+                out.writeUTF(safe(e.source));
+                out.writeUTF(safe(e.downloadUrl));
+                out.writeUTF(safe(e.iconDirect));
+                out.writeUTF(safe(e.githubRepo));
             }
         }
         if (!tmp.renameTo(cacheFile())) throw new IOException("Nao foi possivel salvar o cache");
@@ -332,6 +399,26 @@ public class Store {
                 progress.onStatus(repo.name + " falhou, seguindo com as outras…", -1);
             }
         }
+        if (githubEnabled()) {
+            progress.onStatus("Buscando apps do GitHub aos poucos…", -1);
+            try {
+                List<AppEntry> got = GithubSource.fetchAll(customGithubRepos(),
+                        new GithubSource.Progress() {
+                            @Override public void onStatus(String message) {
+                                progress.onStatus(message, -1);
+                            }
+                        });
+                merged.addAll(got);
+                prefs.edit().putInt("count_github", got.size())
+                        .putLong("sync_github", System.currentTimeMillis())
+                        .remove("error_github").apply();
+                publishPartial(partial, merged);
+            } catch (IOException e) {
+                failures.add("GitHub: " + e.getMessage());
+                prefs.edit().putString("error_github",
+                        String.valueOf(e.getMessage())).apply();
+            }
+        }
         if (merged.isEmpty()) {
             throw new IOException(failures.isEmpty()
                     ? "Nenhum repositório ativado. Ative ao menos um nos Ajustes."
@@ -342,12 +429,20 @@ public class Store {
         Map<String, AppEntry> byPkg = new LinkedHashMap<>();
         for (AppEntry e : merged) {
             AppEntry cur = byPkg.get(e.packageName);
-            if (cur == null || e.versionCode > cur.versionCode) byPkg.put(e.packageName, e);
+            if (cur == null) { byPkg.put(e.packageName, e); continue; }
+            boolean curGithub = "github".equals(cur.source);
+            boolean newGithub = "github".equals(e.source);
+            // mesmo app nas duas fontes: F-Droid vence (hash e versionCode reais)
+            if (curGithub && !newGithub) byPkg.put(e.packageName, e);
+            else if (curGithub == newGithub && e.versionCode > cur.versionCode) {
+                byPkg.put(e.packageName, e);
+            }
         }
         List<AppEntry> list = new ArrayList<>(byPkg.values());
         sortByUpdated(list);
         for (AppEntry e : list) e.prepareSearchText();
         apps = list;
+        appsVersion++;
         lastSync = System.currentTimeMillis();
         prefs.edit().putLong("lastSync", lastSync).apply();
         try {
@@ -373,6 +468,13 @@ public class Store {
     // no indice) aparecem na lista, mas so instalam quando a sincronizacao termina.
     @SafeVarargs
     private final void publishPartial(PartialListener partial, List<AppEntry>... sources) {
+        // 0.7.1: publicar a cada lote de 250 apps copiava/deduplicava/
+        // ordenava o catalogo inteiro sem parar, competindo com a
+        // interface no aparelho fraco. No maximo 1 publicacao por 900 ms;
+        // o fim da sincronizacao sempre publica o catalogo completo.
+        long now = System.currentTimeMillis();
+        if (now - lastPartialPublish < 900) return;
+        lastPartialPublish = now;
         try {
             List<AppEntry> snapshot = new ArrayList<>();
             for (List<AppEntry> live : sources) {
@@ -388,6 +490,7 @@ public class Store {
             sortByUpdated(list);
             for (AppEntry e : list) if (e.searchText.isEmpty()) e.prepareSearchText();
             apps = list;
+            appsVersion++;
             if (partial != null) partial.onPartial(list.size());
         } catch (Throwable ignored) { }
     }
@@ -434,7 +537,9 @@ public class Store {
         if (!dir.exists()) dir.mkdirs();
         File out = new File(dir, entry.apkName);
         // reaproveita se ja baixado e hash confere
-        if (out.exists() && out.length() == entry.size && sha256(out).equalsIgnoreCase(entry.hash)) {
+        boolean hashKnown = entry.hash != null && entry.hash.length() >= 32;
+        if (out.exists() && entry.size > 0 && out.length() == entry.size
+                && (!hashKnown || sha256(out).equalsIgnoreCase(entry.hash))) {
             progress.onStatus("APK já baixado e verificado", 100);
             return out;
         }
@@ -463,14 +568,16 @@ public class Store {
             conn.disconnect();
         }
         String actual = hex(digest.digest());
-        if (!actual.equalsIgnoreCase(entry.hash)) {
+        if (hashKnown && !actual.equalsIgnoreCase(entry.hash)) {
             tmp.delete();
             throw new IOException("SHA-256 não confere. Esperado " + entry.hash
                     + ", recebido " + actual + ". Download descartado.");
         }
         if (out.exists()) out.delete();
         if (!tmp.renameTo(out)) throw new IOException("Não foi possível guardar o APK baixado");
-        progress.onStatus("Download verificado (SHA-256 confere)", 100);
+        progress.onStatus(hashKnown
+                ? "Download verificado (SHA-256 confere)"
+                : "Download concluido (release sem checksum publicado)", 100);
         return out;
     }
 
@@ -501,6 +608,7 @@ public class Store {
         deleteDir(new File(context.getCacheDir(), "apks"));
         deleteDir(new File(context.getCacheDir(), "icons"));
         apps = new ArrayList<>();
+        appsVersion++;
         lastSync = 0;
         prefs.edit().putLong("lastSync", 0).apply();
     }
@@ -516,7 +624,7 @@ public class Store {
         HttpURLConnection conn = (HttpURLConnection) new URL(url).openConnection();
         conn.setConnectTimeout(15000);
         conn.setReadTimeout(30000);
-        conn.setRequestProperty("User-Agent", "DroidLivre/0.6.0 (Android)");
+        conn.setRequestProperty("User-Agent", "DroidLivre/0.7.1 (Android)");
         conn.setInstanceFollowRedirects(true);
         return conn;
     }

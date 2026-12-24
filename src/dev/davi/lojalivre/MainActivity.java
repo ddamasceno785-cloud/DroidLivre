@@ -56,7 +56,7 @@ import java.util.concurrent.Executors;
 public class MainActivity extends Activity {
     // Nome do app centralizado: trocar aqui (e o label do manifesto) renomeia a loja.
     static final String APP_NAME = "DroidLivre";
-    static final String APP_VERSION = "0.6.0";
+    static final String APP_VERSION = "0.7.1";
     // Cores pre-definidas da logo DroidLivre (amostradas da arte):
     // petroleo #06373B, azul #008DFF, verde #23CB4E, vermelho #FF2E2C,
     // amarelo #FFD404. Petroleo manda; facets sao acentos pontuais.
@@ -66,8 +66,15 @@ public class MainActivity extends Activity {
     static int SURFACE = 0xFFFFFFFF;
     static int TEXT = 0xFF0A2429;
     static int MUTED = 0xFF527078;
-    static final int ACCENT = 0xFF06373B;        // petroleo: botoes/selecao
-    static final int ACCENT_DARK = 0xFF06373B;
+    static int ACCENT = 0xFF06373B;              // petroleo: botoes/selecao
+    static final int ACCENT_DARK = 0xFF06373B;   // barra superior (sempre escura)
+    // Contraste (0.7.0): texto de botao secundario NUNCA usa o petroleo
+    // escuro sobre superficie escura (era o bug dos prints do Davi).
+    static int SECONDARY_TEXT = 0xFF06373B;
+    static int SECONDARY_BG = 0xFFFFFFFF;
+    static int SECONDARY_BORDER = 0xFF06373B;
+    static int SWITCH_ON = 0xFF0E7A34;
+    static int SWITCH_OFF = 0xFF8AA6AB;
     static int ACCENT_SOFT = 0xFFDCEEEF;
     static int BORDER = 0xFFCFE0E2;
     static final int BLUE = 0xFF008DFF;
@@ -90,9 +97,15 @@ public class MainActivity extends Activity {
             BG = 0xFF0A1E22;
             SURFACE = 0xFF123036;
             TEXT = 0xFFEAF4F4;
-            MUTED = 0xFF9FBEC2;
-            ACCENT_SOFT = 0xFF17434A;
-            BORDER = 0xFF1E454B;
+            MUTED = 0xFFB7D2D6;
+            ACCENT = 0xFF0E5560;
+            ACCENT_SOFT = 0xFF1B4A52;
+            BORDER = 0xFF35636B;
+            SECONDARY_TEXT = 0xFFEAF4F4;
+            SECONDARY_BG = 0xFF1B4A52;
+            SECONDARY_BORDER = 0xFF7FC4CC;
+            SWITCH_ON = 0xFF23CB4E;
+            SWITCH_OFF = 0xFF5E7E85;
             BLUE_DARK = 0xFF5DB9FF;
             GREEN_DARK = 0xFF4ADE80;
             RED_DARK = 0xFFFF7A78;
@@ -102,8 +115,14 @@ public class MainActivity extends Activity {
             SURFACE = 0xFFFFFFFF;
             TEXT = 0xFF0A2429;
             MUTED = 0xFF527078;
+            ACCENT = 0xFF06373B;
             ACCENT_SOFT = 0xFFDCEEEF;
-            BORDER = 0xFFCFE0E2;
+            BORDER = 0xFFB9D2D6;
+            SECONDARY_TEXT = 0xFF06373B;
+            SECONDARY_BG = 0xFFFFFFFF;
+            SECONDARY_BORDER = 0xFF06373B;
+            SWITCH_ON = 0xFF0E7A34;
+            SWITCH_OFF = 0xFF8AA6AB;
             BLUE_DARK = 0xFF0069C0;
             GREEN_DARK = 0xFF0E7A34;
             RED_DARK = 0xFFC81E1E;
@@ -117,6 +136,7 @@ public class MainActivity extends Activity {
     }
 
     private Store store;
+    private Recommender recommender = new Recommender();
     private IconLoader icons;
     private final ExecutorService bg = Executors.newCachedThreadPool();
     private final Handler main = new Handler(Looper.getMainLooper());
@@ -141,16 +161,36 @@ public class MainActivity extends Activity {
 
     private String query = "";
     private List<AppEntry> filtered = new ArrayList<>();
+    private int displayedCount = 0;
+    private static final int PAGE_SIZE = 80;
     private AppAdapter adapter;
     private ListView listView;
     private TextView listHeader;
+    private Button listMoreButton;
+    // busca em segundo plano com debounce e cancelamento (0.7.1)
+    private final ExecutorService searchExec = Executors.newSingleThreadExecutor();
+    private final java.util.concurrent.atomic.AtomicInteger searchGen =
+            new java.util.concurrent.atomic.AtomicInteger();
+    private Runnable pendingSearch;
+    private String lastRecordedQuery = "";
+    private boolean showingSearch = false;
+    // caches de tela: trocar de aba nao reconstroi tudo (0.7.1)
+    private View cachedHomeView;
+    private String cachedHomeKey = "";
+    private int homeBuildGen = 0;
+    private Map<String, Integer> categoryCountsCache;
+    private long categoryCountsVersion = -1;
+    private final Map<String, List<AppEntry>> listPageCache = new HashMap<>();
+    private long listPageCacheVersion = -1;
+    private long installedStamp = 0;
+    private Runnable pendingRecoSave;
     // pagina "ver tudo" (secao ou categoria); null = aba normal
     private String listPageTitle = null;
     private String listPageCategory = null;
     private String listPageSection = null;
     private List<AppEntry> novidadesCache = null;
     private ScrollView homeScroll = null;
-    private int novidadesCacheSize = -1;
+    private long novidadesCacheVersion = -1;
 
     private static final String[][] CATEGORIES = {
             {"System", "Sistema"},
@@ -276,6 +316,7 @@ public class MainActivity extends Activity {
 
     private void initialize() {
         store = new Store(this);
+        recommender = store.loadRecommender();
         icons = new IconLoader(this);
         setContentView(buildRoot());
         showTab("home");
@@ -310,6 +351,14 @@ public class MainActivity extends Activity {
         refreshInstalledAsync(false);
     }
 
+    @Override protected void onDestroy() {
+        searchGen.incrementAndGet();
+        if (pendingSearch != null) main.removeCallbacks(pendingSearch);
+        if (pendingRecoSave != null) main.removeCallbacks(pendingRecoSave);
+        searchExec.shutdownNow();
+        super.onDestroy();
+    }
+
     @Override public void onBackPressed() {
         if (detailEntry != null) {
             detailEntry = null;
@@ -321,6 +370,9 @@ public class MainActivity extends Activity {
             showTab(currentTab);
         } else if (!query.isEmpty()) {
             query = "";
+            searchGen.incrementAndGet();
+            if (pendingSearch != null) main.removeCallbacks(pendingSearch);
+            showingSearch = false;
             showTab(currentTab);
         } else {
             super.onBackPressed();
@@ -377,14 +429,28 @@ public class MainActivity extends Activity {
             @Override public void beforeTextChanged(CharSequence s, int a, int b, int c) { }
             @Override public void onTextChanged(CharSequence s, int a, int b, int c) { }
             @Override public void afterTextChanged(Editable s) {
+                // 0.7.1: nao busca a cada tecla na thread principal.
+                // Espera a digitacao parar (~150 ms), busca em segundo
+                // plano e cancela a busca anterior se continuar digitando.
                 query = s.toString();
                 detailEntry = null;
                 listPageTitle = null;
                 listPageCategory = null;
                 listPageSection = null;
-                if (!"home".equals(currentTab)) currentTab = "home";
-                paintTabs();
-                showHome();
+                if (!"home".equals(currentTab)) { currentTab = "home"; paintTabs(); }
+                if (pendingSearch != null) main.removeCallbacks(pendingSearch);
+                searchGen.incrementAndGet(); // invalida busca em andamento
+                if (query.trim().isEmpty()) {
+                    showingSearch = false;
+                    showHome();
+                    return;
+                }
+                if (!showingSearch) showSearching();
+                final String wanted = query;
+                pendingSearch = new Runnable() {
+                    @Override public void run() { runSearch(wanted); }
+                };
+                main.postDelayed(pendingSearch, 150);
             }
         });
         header.addView(search);
@@ -419,6 +485,13 @@ public class MainActivity extends Activity {
         statusRetry.setText("Tentar de novo");
         statusRetry.setAllCaps(false);
         statusRetry.setTextSize(12);
+        statusRetry.setTextColor(SECONDARY_TEXT);
+        statusRetry.setTypeface(Typeface.DEFAULT_BOLD);
+        GradientDrawable retryBg = new GradientDrawable();
+        retryBg.setCornerRadius(dp(999));
+        retryBg.setColor(SECONDARY_BG);
+        retryBg.setStroke(dp(2), SECONDARY_BORDER);
+        statusRetry.setBackground(retryBg);
         statusRetry.setVisibility(View.GONE);
         statusRetry.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) {
@@ -527,16 +600,20 @@ public class MainActivity extends Activity {
     }
 
     // ---------------- inicio: secoes de catalogo ----------------
-    private void showHome() {
-        if (!query.trim().isEmpty()) { showSearchResults(); return; }
-        ScrollView scroll = new ScrollView(this);
-        homeScroll = scroll;
-        LinearLayout page = new LinearLayout(this);
-        page.setOrientation(LinearLayout.VERTICAL);
-        page.setPadding(0, dp(6), 0, dp(16));
-        scroll.addView(page);
+    private String homeKey() {
+        return store.appsVersion + "|" + installedStamp + "|"
+                + recommender.signalsVersion + "|" + darkTheme + "|"
+                + store.recommendationsEnabled();
+    }
 
+    private void showHome() {
+        if (!query.trim().isEmpty()) { runSearch(query); return; }
+        showingSearch = false;
         if (store.apps.isEmpty()) {
+            ScrollView scroll = new ScrollView(this);
+            homeScroll = scroll;
+            LinearLayout page = new LinearLayout(this);
+            page.setOrientation(LinearLayout.VERTICAL);
             TextView empty = text(syncing
                     ? "Baixando o catálogo aos poucos…\nOs apps vão aparecendo aqui."
                     : "Catálogo vazio. Toque em Tentar de novo ou sincronize nos Ajustes.",
@@ -544,51 +621,130 @@ public class MainActivity extends Activity {
             empty.setGravity(Gravity.CENTER);
             empty.setPadding(dp(24), dp(48), dp(24), dp(24));
             page.addView(empty);
+            scroll.addView(page);
             content.removeAllViews();
             content.addView(scroll);
             return;
         }
-
-        addShelf(page, "Atualizados recentemente", "recent", topRecent(12));
-        addShelf(page, "Novidades", "new", topNew(12));
-        Map<String, List<AppEntry>> byShelf = shelfApps();
-        for (String[] shelf : SHELVES) {
-            List<AppEntry> apps = byShelf.get(shelf[0]);
-            if (apps != null && apps.size() >= 4) {
-                addShelfCategory(page, shelf[1], shelf[0], apps);
+        // 0.7.1: Inicio ja construido e reaproveitado ao trocar de aba.
+        // Antes cada troca recriava ~96 cartoes e reordenava o catalogo
+        // inteiro pelo recomendador, na thread principal.
+        final String key = homeKey();
+        if (cachedHomeView != null && key.equals(cachedHomeKey)) {
+            homeBuildGen++;
+            if (cachedHomeView.getParent() != null) {
+                ((ViewGroup) cachedHomeView.getParent()).removeView(cachedHomeView);
             }
+            homeScroll = (ScrollView) cachedHomeView;
+            content.removeAllViews();
+            content.addView(cachedHomeView);
+            return;
         }
-
+        final int gen = ++homeBuildGen;
+        final ScrollView scroll = new ScrollView(this);
+        homeScroll = scroll;
+        final LinearLayout page = new LinearLayout(this);
+        page.setOrientation(LinearLayout.VERTICAL);
+        page.setPadding(0, dp(6), 0, dp(16));
+        scroll.addView(page);
+        final TextView loading = text("Carregando…", 14, MUTED, false);
+        loading.setGravity(Gravity.CENTER);
+        loading.setPadding(dp(24), dp(40), dp(24), dp(24));
+        page.addView(loading);
         content.removeAllViews();
         content.addView(scroll);
+
+        final List<AppEntry> catalog = store.apps;
+        final java.util.Set<String> installed = installedVersions.keySet();
+        bg.execute(new Runnable() {
+            @Override public void run() {
+                // dados das prateleiras fora da thread principal
+                final List<String[]> shelfMeta = new ArrayList<>(); // titulo, secao, categoria
+                final List<List<AppEntry>> shelfData = new ArrayList<>();
+                if (store.recommendationsEnabled()) {
+                    List<AppEntry> forYou = recommender.recommend(catalog,
+                            installed, System.currentTimeMillis(), 10);
+                    if (!forYou.isEmpty()) {
+                        shelfMeta.add(new String[]{"Para você", "foryou", null});
+                        shelfData.add(forYou);
+                    }
+                }
+                shelfMeta.add(new String[]{"Atualizados recentemente", "recent", null});
+                shelfData.add(topRecent(catalog, 10));
+                shelfMeta.add(new String[]{"Novidades", "new", null});
+                shelfData.add(topNew(catalog, 10));
+                Map<String, List<AppEntry>> byShelf = shelfApps(catalog);
+                for (String[] shelf : SHELVES) {
+                    List<AppEntry> apps = byShelf.get(shelf[0]);
+                    if (apps != null && apps.size() >= 4) {
+                        shelfMeta.add(new String[]{shelf[1], null, shelf[0]});
+                        shelfData.add(apps);
+                    }
+                }
+                main.post(new Runnable() {
+                    @Override public void run() {
+                        if (gen != homeBuildGen || detailEntry != null
+                                || !query.trim().isEmpty()
+                                || !"home".equals(currentTab)) return;
+                        page.removeView(loading);
+                        addShelvesChunked(page, scroll, shelfMeta, shelfData, 0, gen, key);
+                    }
+                });
+            }
+        });
     }
 
-    private List<AppEntry> topRecent(int limit) {
-        // store.apps ja vem ordenado por lastUpdated desc
-        return new ArrayList<>(store.apps.subList(0, Math.min(limit, store.apps.size())));
+    /** Adiciona prateleiras em pedacos (2 por quadro) para nao travar o toque. */
+    private void addShelvesChunked(final LinearLayout page, final ScrollView scroll,
+                                   final List<String[]> meta,
+                                   final List<List<AppEntry>> data,
+                                   final int index, final int gen, final String key) {
+        if (gen != homeBuildGen) return;
+        int end = Math.min(index + 2, meta.size());
+        for (int i = index; i < end; i++) {
+            String[] m = meta.get(i);
+            if (m[2] != null) addShelfCategory(page, m[0], m[2], data.get(i));
+            else addShelf(page, m[0], m[1], data.get(i));
+        }
+        if (end < meta.size()) {
+            main.postDelayed(new Runnable() {
+                @Override public void run() {
+                    addShelvesChunked(page, scroll, meta, data, end, gen, key);
+                }
+            }, 16);
+        } else if (key.equals(homeKey())) {
+            cachedHomeView = scroll;
+            cachedHomeKey = key;
+        }
     }
 
-    private List<AppEntry> topNew(int limit) {
-        if (novidadesCache == null || novidadesCacheSize != store.apps.size()) {
-            List<AppEntry> copy = new ArrayList<>(store.apps);
+    private List<AppEntry> topRecent(List<AppEntry> catalog, int limit) {
+        // catalogo ja vem ordenado por lastUpdated desc
+        return new ArrayList<>(catalog.subList(0, Math.min(limit, catalog.size())));
+    }
+
+    private synchronized List<AppEntry> topNew(List<AppEntry> catalog, int limit) {
+        if (novidadesCache == null || novidadesCacheVersion != store.appsVersion) {
+            List<AppEntry> copy = new ArrayList<>(catalog);
             Collections.sort(copy, new Comparator<AppEntry>() {
                 @Override public int compare(AppEntry a, AppEntry b) {
                     return Long.compare(b.added, a.added);
                 }
             });
             novidadesCache = copy;
-            novidadesCacheSize = store.apps.size();
+            novidadesCacheVersion = store.appsVersion;
         }
-        return new ArrayList<>(novidadesCache.subList(0, Math.min(limit, novidadesCache.size())));
+        return new ArrayList<>(novidadesCache.subList(0,
+                Math.min(limit, novidadesCache.size())));
     }
 
-    private Map<String, List<AppEntry>> shelfApps() {
+    private Map<String, List<AppEntry>> shelfApps(List<AppEntry> catalog) {
         Map<String, List<AppEntry>> out = new HashMap<>();
         for (String[] shelf : SHELVES) out.put(shelf[0], new ArrayList<AppEntry>());
-        for (AppEntry e : store.apps) {
+        for (AppEntry e : catalog) {
             for (String[] shelf : SHELVES) {
                 List<AppEntry> list = out.get(shelf[0]);
-                if (list.size() < 12 && e.categories.contains(shelf[0])) list.add(e);
+                if (list.size() < 10 && e.categories.contains(shelf[0])) list.add(e);
             }
         }
         return out;
@@ -691,11 +847,11 @@ public class MainActivity extends Activity {
         Long installed = installedVersions.get(e.packageName);
         if (installed != null) {
             boolean update = e.isUpdateFor(installed);
-            TextView badge = text(update ? "Atualizar" : "Instalado", 10, update ? TEXT : Color.WHITE, true);
+            TextView badge = text(update ? "Atualizar" : "Instalado", 10, 0xFF0A2429, true);
             badge.setPadding(dp(7), dp(3), dp(7), dp(3));
             GradientDrawable bb = new GradientDrawable();
             bb.setCornerRadius(dp(999));
-            bb.setColor(update ? YELLOW : GREEN);
+            bb.setColor(update ? YELLOW : GREEN); // texto escuro sobre facet claro
             badge.setBackground(bb);
             LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
@@ -710,34 +866,115 @@ public class MainActivity extends Activity {
     }
 
     // ---------------- busca / lista completa ----------------
-    private void showSearchResults() {
-        String q = query.trim().toLowerCase(Locale.ROOT);
-        List<AppEntry> out = new ArrayList<>();
-        for (AppEntry e : store.apps) {
-            String hay = e.searchText;
-            if (hay == null || hay.isEmpty()) {
-                hay = (e.displayName() + " " + e.packageName + " " + e.summary)
-                        .toLowerCase(Locale.ROOT);
+    /** Tela imediata enquanto a primeira busca roda em segundo plano. */
+    private void showSearching() {
+        showingSearch = true;
+        filtered = new ArrayList<>();
+        displayedCount = 0;
+        showAppList("Buscando “" + query.trim() + "”…", false);
+    }
+
+    /**
+     * Busca em segundo plano (0.7.1): debounce no campo, cancelamento da
+     * busca obsoleta, relevancia com o gosto pessoal so desempatando e
+     * pagina de 80 resultados por vez. Digitar nao trava mais a tela.
+     */
+    private void runSearch(final String wanted) {
+        if (wanted == null || wanted.trim().isEmpty()) { showHome(); return; }
+        final int gen = searchGen.incrementAndGet();
+        final List<AppEntry> catalog = store.apps;
+        final Recommender rec = store.recommendationsEnabled() ? recommender : null;
+        searchExec.execute(new Runnable() {
+            @Override public void run() {
+                final SearchEngine.Result result = SearchEngine.search(
+                        catalog, wanted, rec, System.currentTimeMillis(),
+                        new SearchEngine.Cancel() {
+                            @Override public boolean cancelled() {
+                                return gen != searchGen.get();
+                            }
+                        });
+                if (result.cancelled) return;
+                main.post(new Runnable() {
+                    @Override public void run() {
+                        if (gen != searchGen.get() || detailEntry != null
+                                || !"home".equals(currentTab)
+                                || !wanted.equals(query)) return;
+                        showingSearch = true;
+                        filtered = result.apps;
+                        displayedCount = Math.min(PAGE_SIZE, filtered.size());
+                        showAppList(result.total + " resultado(s) para “"
+                                + wanted.trim() + "”", false);
+                        // aprende com a busca uma vez por termo, sem gravar
+                        // na thread principal
+                        String term = wanted.trim();
+                        if (term.length() >= 3 && store.recommendationsEnabled()
+                                && !term.equalsIgnoreCase(lastRecordedQuery)) {
+                            lastRecordedQuery = term;
+                            recommender.recordSearch(term);
+                            saveRecommenderAsync();
+                        }
+                    }
+                });
             }
-            if (hay.contains(q)) out.add(e);
-        }
-        filtered = out;
-        showAppList(out.size() + " resultado(s) para “" + query.trim() + "”", false);
+        });
     }
 
     private void showListPage() {
-        List<AppEntry> out = new ArrayList<>();
-        if (listPageCategory != null) {
-            for (AppEntry e : store.apps) {
-                if (e.categories.contains(listPageCategory)) out.add(e);
-            }
-        } else if ("new".equals(listPageSection)) {
-            out = topNew(Math.min(300, store.apps.size()));
-        } else {
-            out = topRecent(Math.min(300, store.apps.size()));
+        // dados fora da thread principal, com cache por versao do catalogo;
+        // a tela abre na hora com o titulo e preenche quando ficar pronto
+        final String title = listPageTitle;
+        final String category = listPageCategory;
+        final String section = listPageSection;
+        final long version = store.appsVersion;
+        if (listPageCacheVersion != version) {
+            listPageCache.clear();
+            listPageCacheVersion = version;
         }
-        filtered = out;
-        showAppList(listPageTitle + " • " + out.size() + " apps", true);
+        final String cacheKey = category != null ? "cat:" + category
+                : "sec:" + section + ":" + recommender.signalsVersion
+                        + ":" + installedStamp;
+        List<AppEntry> cached = listPageCache.get(cacheKey);
+        if (cached != null) {
+            filtered = cached;
+            displayedCount = Math.min(PAGE_SIZE, filtered.size());
+            showAppList(title + " • " + cached.size() + " apps", true);
+            return;
+        }
+        filtered = new ArrayList<>();
+        displayedCount = 0;
+        showAppList(title + " • carregando…", true);
+        final List<AppEntry> catalog = store.apps;
+        final java.util.Set<String> installed = installedVersions.keySet();
+        bg.execute(new Runnable() {
+            @Override public void run() {
+                List<AppEntry> out = new ArrayList<>();
+                if (category != null) {
+                    for (AppEntry e : catalog) {
+                        if (e.categories.contains(category)) out.add(e);
+                    }
+                } else if ("foryou".equals(section)) {
+                    out = recommender.recommend(catalog, installed,
+                            System.currentTimeMillis(), 100);
+                } else if ("new".equals(section)) {
+                    out = topNew(catalog, Math.min(300, catalog.size()));
+                } else {
+                    out = topRecent(catalog, Math.min(300, catalog.size()));
+                }
+                final List<AppEntry> result = out;
+                main.post(new Runnable() {
+                    @Override public void run() {
+                        if (detailEntry != null || listPageTitle == null
+                                || !title.equals(listPageTitle)) return;
+                        if (listPageCacheVersion == version) {
+                            listPageCache.put(cacheKey, result);
+                        }
+                        filtered = result;
+                        displayedCount = Math.min(PAGE_SIZE, filtered.size());
+                        showAppList(title + " • " + result.size() + " apps", true);
+                    }
+                });
+            }
+        });
     }
 
     private void showAppList(String header, boolean withBack) {
@@ -766,7 +1003,10 @@ public class MainActivity extends Activity {
         if (filtered.isEmpty()) {
             TextView empty = text(store.apps.isEmpty() && syncing
                     ? "Baixando o catálogo aos poucos… os apps vão aparecendo aqui."
-                    : "Nenhum app encontrado.", 14, MUTED, false);
+                    : showingSearch && !query.trim().isEmpty()
+                            && header.startsWith("Buscando")
+                            ? "Procurando no catálogo…"
+                            : "Nenhum app encontrado.", 14, MUTED, false);
             empty.setGravity(Gravity.CENTER);
             empty.setPadding(dp(24), dp(40), dp(24), dp(24));
             page.addView(empty);
@@ -776,17 +1016,42 @@ public class MainActivity extends Activity {
         listView.setDividerHeight(0);
         listView.setPadding(dp(10), 0, dp(10), dp(10));
         listView.setClipToPadding(false);
+        // pagina de resultados: so PAGE_SIZE linhas por vez (0.7.1)
+        listMoreButton = secondaryButton("");
+        listMoreButton.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                displayedCount = Math.min(displayedCount + PAGE_SIZE, filtered.size());
+                if (adapter != null) adapter.notifyDataSetChanged();
+                updateMoreButton();
+            }
+        });
+        LinearLayout footer = new LinearLayout(this);
+        footer.setGravity(Gravity.CENTER);
+        footer.addView(listMoreButton);
+        listView.addFooterView(footer);
         adapter = new AppAdapter();
         listView.setAdapter(adapter);
+        updateMoreButton();
         listView.setOnItemClickListener(new AdapterView.OnItemClickListener() {
             @Override public void onItemClick(AdapterView<?> parent, View view, int pos, long id) {
-                showDetail(filtered.get(pos));
+                if (pos < filtered.size()) showDetail(filtered.get(pos));
             }
         });
         page.addView(listView, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
         content.removeAllViews();
         content.addView(page);
+    }
+
+    private void updateMoreButton() {
+        if (listMoreButton == null) return;
+        int remaining = filtered.size() - displayedCount;
+        if (remaining > 0) {
+            listMoreButton.setText("Mostrar mais (" + remaining + " restantes)");
+            listMoreButton.setVisibility(View.VISIBLE);
+        } else {
+            listMoreButton.setVisibility(View.GONE);
+        }
     }
 
     // ---------------- categorias ----------------
@@ -801,13 +1066,19 @@ public class MainActivity extends Activity {
         sub.setPadding(0, dp(2), 0, dp(12));
         page.addView(sub);
 
-        Map<String, Integer> counts = new HashMap<>();
-        for (AppEntry e : store.apps) {
-            for (String c : e.categories) {
-                Integer n = counts.get(c);
-                counts.put(c, n == null ? 1 : n + 1);
+        if (categoryCountsCache == null
+                || categoryCountsVersion != store.appsVersion) {
+            Map<String, Integer> counts = new HashMap<>();
+            for (AppEntry e : store.apps) {
+                for (String c : e.categories) {
+                    Integer n = counts.get(c);
+                    counts.put(c, n == null ? 1 : n + 1);
+                }
             }
+            categoryCountsCache = counts;
+            categoryCountsVersion = store.appsVersion;
         }
+        Map<String, Integer> counts = categoryCountsCache;
         GridLayout grid = new GridLayout(this);
         grid.setColumnCount(2);
         int catIndex = 0;
@@ -832,7 +1103,7 @@ public class MainActivity extends Activity {
 
             int facet = FACETS[catIndex++ % FACETS.length];
             TextView initial = text(cat[1].substring(0, 1), 17,
-                    facet == YELLOW ? TEXT : Color.WHITE, true);
+                    (facet == YELLOW || facet == GREEN) ? 0xFF0A2429 : Color.WHITE, true);
             initial.setGravity(Gravity.CENTER);
             GradientDrawable circle = new GradientDrawable();
             circle.setShape(GradientDrawable.OVAL);
@@ -857,6 +1128,8 @@ public class MainActivity extends Activity {
                     listPageTitle = title;
                     listPageCategory = category;
                     listPageSection = null;
+                    recommender.recordCategory(category);
+                    saveRecommenderAsync();
                     showListPage();
                 }
             });
@@ -869,16 +1142,12 @@ public class MainActivity extends Activity {
 
     // ---------------- atualizacoes ----------------
     private void showUpdates() {
-        List<AppEntry> updates = computeUpdates();
-        updatesCount = updates.size();
-        paintTabs();
-        filtered = updates;
+        filtered = new ArrayList<>();
+        displayedCount = 0;
         LinearLayout page = new LinearLayout(this);
         page.setOrientation(LinearLayout.VERTICAL);
         page.setPadding(dp(6), dp(8), dp(6), dp(8));
-        TextView head = text(updates.isEmpty()
-                ? "Nenhuma atualização disponível"
-                : updates.size() + " atualização(ões) disponível(is)", 18, TEXT, true);
+        final TextView head = text("Verificando atualizações…", 18, TEXT, true);
         head.setPadding(dp(10), dp(4), dp(10), 0);
         page.addView(head);
         TextView sub = text("Comparado com os apps instalados neste aparelho. "
@@ -896,20 +1165,40 @@ public class MainActivity extends Activity {
         listView.setAdapter(adapter);
         listView.setOnItemClickListener(new AdapterView.OnItemClickListener() {
             @Override public void onItemClick(AdapterView<?> parent, View view, int pos, long id) {
-                showDetail(filtered.get(pos));
+                if (pos < filtered.size()) showDetail(filtered.get(pos));
             }
         });
         page.addView(listView, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
         content.removeAllViews();
         content.addView(page);
+        bg.execute(new Runnable() {
+            @Override public void run() {
+                final List<AppEntry> updates = computeUpdates();
+                main.post(new Runnable() {
+                    @Override public void run() {
+                        updatesCount = updates.size();
+                        paintTabs();
+                        if (detailEntry != null || !"updates".equals(currentTab)
+                                || listPageTitle != null) return;
+                        filtered = updates;
+                        displayedCount = filtered.size();
+                        head.setText(updates.isEmpty()
+                                ? "Nenhuma atualização disponível"
+                                : updates.size() + " atualização(ões) disponível(is)");
+                        if (adapter != null) adapter.notifyDataSetChanged();
+                    }
+                });
+            }
+        });
     }
 
     private List<AppEntry> computeUpdates() {
         List<AppEntry> out = new ArrayList<>();
+        Map<String, Long> installed = installedVersions;
         for (AppEntry e : store.apps) {
-            Long installed = installedVersions.get(e.packageName);
-            if (installed != null && e.isUpdateFor(installed)
+            Long code = installed.get(e.packageName);
+            if (code != null && e.isUpdateFor(code)
                     && e.compatibleWith(Build.VERSION.SDK_INT, Build.SUPPORTED_ABIS)) {
                 out.add(e);
             }
@@ -1001,6 +1290,107 @@ public class MainActivity extends Activity {
         });
         page.addView(perm);
 
+        page.addView(sectionTitle("Recomendações “Para você”"));
+        page.addView(text("A loja aprende neste aparelho, sem conta e sem enviar "
+                + "dados, quais tipos de app você instala, abre e busca — e mostra "
+                + "mais desse tipo na prateleira “Para você”.", 13, MUTED, false));
+        LinearLayout recoRow = new LinearLayout(this);
+        recoRow.setOrientation(LinearLayout.HORIZONTAL);
+        recoRow.setGravity(Gravity.CENTER_VERTICAL);
+        TextView recoLabel = text("Recomendações ligadas", 15, TEXT, true);
+        recoLabel.setLayoutParams(new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        recoRow.addView(recoLabel);
+        Switch recoSwitch = new Switch(this);
+        recoSwitch.setChecked(store.recommendationsEnabled());
+        styleSwitch(recoSwitch);
+        recoSwitch.setOnCheckedChangeListener(
+                new android.widget.CompoundButton.OnCheckedChangeListener() {
+                    @Override public void onCheckedChanged(
+                            android.widget.CompoundButton b, boolean checked) {
+                        store.setRecommendationsEnabled(checked);
+                        toast(checked ? "Recomendações ligadas" : "Recomendações desligadas");
+                    }
+                });
+        recoRow.addView(recoSwitch);
+        page.addView(recoRow);
+        Button clearReco = secondaryButton("Apagar aprendizado");
+        clearReco.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                if (pendingRecoSave != null) {
+                    main.removeCallbacks(pendingRecoSave);
+                    pendingRecoSave = null;
+                }
+                recommender.clear();
+                store.clearRecommender();
+                toast("Aprendizado apagado. A loja recomeça do zero.");
+            }
+        });
+        page.addView(clearReco);
+
+        page.addView(sectionTitle("Fonte GitHub"));
+        page.addView(text("Apps open source que publicam APK nas releases oficiais "
+                + "do GitHub (Obtainium, Shizuku, Seal, Mihon, LocalSend e mais), "
+                + "integrados ao catálogo com origem “GitHub”.", 13, MUTED, false));
+        LinearLayout ghRow = new LinearLayout(this);
+        ghRow.setOrientation(LinearLayout.HORIZONTAL);
+        ghRow.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout ghTexts = new LinearLayout(this);
+        ghTexts.setOrientation(LinearLayout.VERTICAL);
+        ghTexts.setLayoutParams(new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        ghTexts.addView(text("Apps do GitHub", 15, TEXT, true));
+        int ghCount = store.githubCount();
+        long ghSync = store.githubLastSync();
+        String ghMeta = ghCount >= 0 ? ghCount + " apps" : "ainda não sincronizada";
+        if (ghSync > 0) ghMeta += " • " + formatDate(ghSync);
+        ghTexts.addView(text(ghMeta, 11, BLUE_DARK, false));
+        String ghError = store.githubError();
+        if (ghError != null && !ghError.isEmpty()) {
+            ghTexts.addView(text("Última sincronização falhou: " + ghError, 11, WARN, false));
+        }
+        ghRow.addView(ghTexts);
+        Switch ghSwitch = new Switch(this);
+        ghSwitch.setChecked(store.githubEnabled());
+        styleSwitch(ghSwitch);
+        ghSwitch.setOnCheckedChangeListener(
+                new android.widget.CompoundButton.OnCheckedChangeListener() {
+                    @Override public void onCheckedChanged(
+                            android.widget.CompoundButton b, boolean checked) {
+                        store.setGithubEnabled(checked);
+                        toast(checked ? "GitHub ativado. Buscando aos poucos…"
+                                : "GitHub desativado. Sincronizando…");
+                        syncNow();
+                    }
+                });
+        ghRow.addView(ghSwitch);
+        page.addView(ghRow);
+        for (final String repo : store.customGithubRepos()) {
+            LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            row.setGravity(Gravity.CENTER_VERTICAL);
+            TextView label = text("GitHub: " + repo, 13, TEXT, false);
+            label.setLayoutParams(new LinearLayout.LayoutParams(0,
+                    ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+            row.addView(label);
+            Button remove = secondaryButton("Remover");
+            remove.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    store.removeCustomGithubRepo(repo);
+                    toast(repo + " removido");
+                    showSettings();
+                    syncNow();
+                }
+            });
+            row.addView(remove);
+            page.addView(row);
+        }
+        Button addGithub = secondaryButton("Adicionar repositório do GitHub");
+        addGithub.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { showAddGithubDialog(); }
+        });
+        page.addView(addGithub);
+
         page.addView(sectionTitle("Lojas e repositórios"));
         page.addView(text("Ligue as lojas que quiser. Cada uma baixa seu catálogo "
                 + "aos poucos e os apps mostram de qual loja vieram.", 13, MUTED, false));
@@ -1055,7 +1445,7 @@ public class MainActivity extends Activity {
 
             Switch sw = new Switch(this);
             sw.setChecked(store.repoEnabled(repo));
-            sw.setThumbTintList(android.content.res.ColorStateList.valueOf(ACCENT_DARK));
+            styleSwitch(sw);
             sw.setOnCheckedChangeListener(new android.widget.CompoundButton.OnCheckedChangeListener() {
                 @Override public void onCheckedChanged(android.widget.CompoundButton b, boolean checked) {
                     store.setRepoEnabled(repo, checked);
@@ -1171,12 +1561,12 @@ public class MainActivity extends Activity {
             b.setText(labels[i]);
             b.setAllCaps(false);
             b.setTextSize(13);
-            b.setTextColor(active ? Color.WHITE : TEXT);
+            b.setTextColor(active ? Color.WHITE : SECONDARY_TEXT);
             b.setTypeface(active ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
             GradientDrawable d = new GradientDrawable();
             d.setCornerRadius(dp(999));
-            d.setColor(active ? ACCENT : SURFACE);
-            d.setStroke(dp(1), active ? ACCENT : BORDER);
+            d.setColor(active ? ACCENT : SECONDARY_BG);
+            d.setStroke(dp(2), active ? ACCENT : SECONDARY_BORDER);
             b.setBackground(d);
             LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                     0, dp(44), 1f);
@@ -1237,9 +1627,53 @@ public class MainActivity extends Activity {
                 .show();
     }
 
+    private void showAddGithubDialog() {
+        LinearLayout form = new LinearLayout(this);
+        form.setOrientation(LinearLayout.VERTICAL);
+        form.setPadding(dp(20), dp(8), dp(20), 0);
+        final EditText input = new EditText(this);
+        input.setHint("dono/repo, ex.: localsend/localsend");
+        input.setSingleLine(true);
+        input.setTextColor(TEXT);
+        input.setHintTextColor(MUTED);
+        form.addView(input);
+        TextView note = text("O projeto precisa publicar APK nas releases do "
+                + "GitHub. A loja busca a release mais recente e integra ao catálogo.",
+                12, MUTED, false);
+        note.setPadding(0, dp(8), 0, 0);
+        form.addView(note);
+        dialog()
+                .setTitle("Adicionar repositório do GitHub")
+                .setView(form)
+                .setPositiveButton("Adicionar", new DialogInterface.OnClickListener() {
+                    @Override public void onClick(DialogInterface d, int w) {
+                        try {
+                            String repo = store.addCustomGithubRepo(
+                                    input.getText().toString());
+                            store.setGithubEnabled(true);
+                            toast(repo + " adicionado. Buscando a release…");
+                            showSettings();
+                            syncNow();
+                        } catch (IllegalArgumentException ex) {
+                            dialog()
+                                    .setTitle("Não deu para adicionar")
+                                    .setMessage(ex.getMessage())
+                                    .setPositiveButton("Entendi", null)
+                                    .show();
+                        }
+                    }
+                })
+                .setNegativeButton("Cancelar", null)
+                .show();
+    }
+
     // ---------------- detalhe ----------------
     private void showDetail(final AppEntry e) {
         detailEntry = e;
+        if (store != null && store.recommendationsEnabled()) {
+            recommender.record(e, 1.0);
+            saveRecommenderAsync(); // gravar nao trava a abertura da pagina
+        }
         ScrollView scroll = new ScrollView(this);
         LinearLayout page = new LinearLayout(this);
         page.setOrientation(LinearLayout.VERTICAL);
@@ -1263,7 +1697,7 @@ public class MainActivity extends Activity {
         ImageView icon = new ImageView(this);
         icon.setLayoutParams(new LinearLayout.LayoutParams(dp(84), dp(84)));
         icon.setScaleType(ImageView.ScaleType.FIT_CENTER);
-        icons.load(e, icon);
+        icons.load(e, icon, true);
         top.addView(icon);
         LinearLayout names = new LinearLayout(this);
         names.setOrientation(LinearLayout.VERTICAL);
@@ -1331,6 +1765,26 @@ public class MainActivity extends Activity {
             page.addView(warn);
         }
 
+        if (store.recommendationsEnabled()) {
+            Map<String, String> catNames = new HashMap<>();
+            for (String[] c : CATEGORIES) catNames.put(c[0], c[1]);
+            String reason = recommender.reason(e, catNames);
+            if (!reason.isEmpty()) {
+                TextView why = text("★ " + reason, 13, BLUE_DARK, true);
+                why.setPadding(0, dp(10), 0, 0);
+                page.addView(why);
+            }
+        }
+        if ("github".equals(e.source)) {
+            TextView src = text("Fonte: release oficial no GitHub (" + e.githubRepo
+                    + "). Download direto do projeto"
+                    + (e.hash != null && e.hash.length() >= 32
+                            ? ", com checksum conferido." : ".")
+                    , 12, MUTED, false);
+            src.setPadding(0, dp(8), 0, 0);
+            page.addView(src);
+        }
+
         // informacoes
         page.addView(sectionTitle("Informações"));
         LinearLayout info = new LinearLayout(this);
@@ -1344,30 +1798,70 @@ public class MainActivity extends Activity {
         info.addView(infoRow("Versão", e.versionName + " (" + e.versionCode + ")"));
         info.addView(infoRow("Tamanho", AppEntry.formatSize(e.size)));
         if (!e.license.isEmpty()) info.addView(infoRow("Licença", e.license));
-        info.addView(infoRow("Repositório", e.repoName));
+        info.addView(infoRow("Repositório", "github".equals(e.source)
+                ? "GitHub • " + e.githubRepo : e.repoName));
         if (e.minSdk > 0) info.addView(infoRow("Android mínimo", "API " + e.minSdk));
         if (e.lastUpdated > 0) info.addView(infoRow("Atualizado em", formatDate(e.lastUpdated)));
         if (installed != null) info.addView(infoRow("Instalado", "código " + installed));
         info.addView(infoRow("Pacote", e.packageName));
         page.addView(info);
 
-        if (e.whatsNew != null && !e.whatsNew.trim().isEmpty()) {
-            page.addView(sectionTitle("O que há de novo"));
-            page.addView(text(AppEntry.stripHtml(e.whatsNew), 14, TEXT, false));
-        }
-        if (!e.description.isEmpty()) {
-            page.addView(sectionTitle("Descrição"));
-            page.addView(text(AppEntry.stripHtml(e.description), 14, TEXT, false));
-        }
-        if (!e.permissions.isEmpty()) {
-            page.addView(sectionTitle("Permissões (" + e.permissions.size() + ")"));
-            StringBuilder sb = new StringBuilder();
-            for (String p : e.permissions) sb.append("• ").append(prettyPermission(p)).append("\n");
-            page.addView(text(sb.toString().trim(), 12, MUTED, false));
-        }
-
         content.removeAllViews();
         content.addView(scroll);
+
+        // Texto longo (notas/descricao/permissoes) e formatado em segundo
+        // plano e entra logo depois: abrir a pagina e imediato (0.7.1).
+        final LinearLayout detailPage = page;
+        bg.execute(new Runnable() {
+            @Override public void run() {
+                final String whatsNew = e.whatsNew != null
+                        && !e.whatsNew.trim().isEmpty()
+                        ? AppEntry.stripHtml(e.whatsNew) : null;
+                final String description = !e.description.isEmpty()
+                        ? AppEntry.stripHtml(e.description) : null;
+                String perms = null;
+                if (!e.permissions.isEmpty()) {
+                    StringBuilder sb = new StringBuilder();
+                    for (String perm : e.permissions) {
+                        sb.append("• ").append(prettyPermission(perm)).append("\n");
+                    }
+                    perms = sb.toString().trim();
+                }
+                final String permissions = perms;
+                main.post(new Runnable() {
+                    @Override public void run() {
+                        if (detailEntry != e) return;
+                        if (whatsNew != null) {
+                            detailPage.addView(sectionTitle("O que há de novo"));
+                            detailPage.addView(text(whatsNew, 14, TEXT, false));
+                        }
+                        if (description != null) {
+                            detailPage.addView(sectionTitle("Descrição"));
+                            detailPage.addView(text(description, 14, TEXT, false));
+                        }
+                        if (permissions != null) {
+                            detailPage.addView(sectionTitle(
+                                    "Permissões (" + e.permissions.size() + ")"));
+                            detailPage.addView(text(permissions, 12, MUTED, false));
+                        }
+                    }
+                });
+            }
+        });
+    }
+
+    /** Grava o aprendizado agrupado e fora da thread principal. */
+    private void saveRecommenderAsync() {
+        if (pendingRecoSave != null) main.removeCallbacks(pendingRecoSave);
+        pendingRecoSave = new Runnable() {
+            @Override public void run() {
+                pendingRecoSave = null;
+                bg.execute(new Runnable() {
+                    @Override public void run() { store.saveRecommender(recommender); }
+                });
+            }
+        };
+        main.postDelayed(pendingRecoSave, 700);
     }
 
     private View infoRow(String label, String value) {
@@ -1413,29 +1907,39 @@ public class MainActivity extends Activity {
                         }
                     }, new Store.PartialListener() {
                         @Override public void onPartial(final int count) {
+                            // 0.7.1: sincronizar nao pode roubar a tela de
+                            // quem esta buscando/navegando. So atualiza o
+                            // Inicio parado no topo, no maximo a cada 2,5 s.
                             long now = System.currentTimeMillis();
-                            if (now - lastPartialUi < 700) return;
+                            if (now - lastPartialUi < 2500) return;
                             lastPartialUi = now;
                             main.post(new Runnable() {
                                 @Override public void run() {
-                                    // secoes vao populando aos poucos, sem
-                                    // resetar a rolagem de quem ja esta navegando
-                                    boolean browsing = "home".equals(currentTab)
-                                            && query.trim().isEmpty() && listPageTitle == null
-                                            && homeScroll != null && homeScroll.getScrollY() > dp(80);
-                                    if (detailEntry == null && !browsing) refreshCurrent();
+                                    boolean idleHome = "home".equals(currentTab)
+                                            && query.trim().isEmpty()
+                                            && listPageTitle == null
+                                            && detailEntry == null
+                                            && (homeScroll == null
+                                                    || homeScroll.getScrollY() <= dp(80));
+                                    if (idleHome) refreshCurrent();
                                 }
                             });
                         }
                     });
+                    final int updates = computeUpdates().size();
                     main.post(new Runnable() {
                         @Override public void run() {
                             syncing = false;
-                            novidadesCache = null;
                             refreshInstalledAsync(true);
-                            refreshCurrent();
-                            updatesCount = computeUpdates().size();
+                            updatesCount = updates;
                             paintTabs();
+                            // nao troca a tela de quem esta no meio de algo:
+                            // busca/pagina aberta continuam com o que tem,
+                            // a proxima busca ja usa o catalogo novo
+                            if (detailEntry == null && query.trim().isEmpty()
+                                    && listPageTitle == null) {
+                                refreshCurrent();
+                            }
                             setStatus(store.apps.size() + " apps no catálogo"
                                     + (updatesCount > 0 ? " \u2022 " + updatesCount + " atualização(ões)" : ""), -2);
                         }
@@ -1448,7 +1952,9 @@ public class MainActivity extends Activity {
                                     ? ex.getMessage() : ex.getClass().getSimpleName();
                             setStatus("Falha ao sincronizar: " + msg, -2);
                             if (statusRetry != null) statusRetry.setVisibility(View.VISIBLE);
-                            refreshCurrent();
+                            if (detailEntry == null && query.trim().isEmpty()) {
+                                refreshCurrent();
+                            }
                         }
                     });
                 }
@@ -1630,6 +2136,8 @@ public class MainActivity extends Activity {
                             refreshInstalledAsync(true);
                             if (error == null) {
                                 progressLabel.setText("");
+                                recommender.record(e, 5.0);
+                                saveRecommenderAsync();
                                 toast(e.displayName() + " instalado");
                                 showDetail(e);
                             } else {
@@ -1678,14 +2186,22 @@ public class MainActivity extends Activity {
                         versions.put(pi.packageName, code);
                     }
                 } catch (Throwable ignored) { }
+                final boolean changed = !versions.equals(installedVersions);
                 installedVersions = versions;
+                if (store != null && !store.apps.isEmpty()) {
+                    recommender.seedInstalled(store.apps, versions.keySet());
+                    store.saveRecommender(recommender); // ja estamos em segundo plano
+                }
+                final int updates = store == null ? 0 : computeUpdates().size();
                 lastInstalledRefresh = System.currentTimeMillis();
                 refreshingInstalled = false;
                 main.post(new Runnable() {
                     @Override public void run() {
-                        updatesCount = computeUpdates().size();
+                        if (changed) installedStamp++;
+                        updatesCount = updates;
                         paintTabs();
-                        if (detailEntry == null && adapter != null) {
+                        if (changed && detailEntry == null && adapter != null
+                                && listPageTitle == null) {
                             adapter.notifyDataSetChanged();
                         }
                     }
@@ -1696,7 +2212,9 @@ public class MainActivity extends Activity {
 
     // ---------------- lista estilo catalogo ----------------
     private class AppAdapter extends BaseAdapter {
-        @Override public int getCount() { return filtered.size(); }
+        @Override public int getCount() {
+            return Math.min(displayedCount, filtered.size());
+        }
         @Override public Object getItem(int pos) { return filtered.get(pos); }
         @Override public long getItemId(int pos) { return pos; }
 
@@ -1759,13 +2277,13 @@ public class MainActivity extends Activity {
             Long installed = installedVersions.get(e.packageName);
             if (installed != null && e.isUpdateFor(installed)) {
                 row.badge.setText("Atualizar");
-                row.badge.setTextColor(TEXT);
+                row.badge.setTextColor(0xFF0A2429);
                 row.badge.setBackground(badgeBg(YELLOW));
                 row.badge.setVisibility(View.VISIBLE);
             } else if (installed != null) {
                 row.badge.setText("Instalado");
-                row.badge.setTextColor(Color.WHITE);
-                row.badge.setBackground(badgeBg(GREEN_DARK));
+                row.badge.setTextColor(0xFF0A2429);
+                row.badge.setBackground(badgeBg(GREEN));
                 row.badge.setVisibility(View.VISIBLE);
             } else {
                 row.badge.setVisibility(View.GONE);
@@ -1773,7 +2291,19 @@ public class MainActivity extends Activity {
             return convert;
         }
 
+        private GradientDrawable badgeYellow;
+        private GradientDrawable badgeGreen;
+
         private GradientDrawable badgeBg(int color) {
+            if (color == YELLOW) {
+                if (badgeYellow == null) badgeYellow = makeBadge(YELLOW);
+                return badgeYellow;
+            }
+            if (badgeGreen == null) badgeGreen = makeBadge(GREEN);
+            return badgeGreen;
+        }
+
+        private GradientDrawable makeBadge(int color) {
             GradientDrawable d = new GradientDrawable();
             d.setCornerRadius(dp(999));
             d.setColor(color);
@@ -1812,6 +2342,7 @@ public class MainActivity extends Activity {
         GradientDrawable d = new GradientDrawable();
         d.setCornerRadius(dp(12));
         d.setColor(ACCENT);
+        if (darkTheme) d.setStroke(dp(1), SECONDARY_BORDER);
         b.setBackground(d);
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, dp(52));
@@ -1825,17 +2356,30 @@ public class MainActivity extends Activity {
         b.setText(label);
         b.setAllCaps(false);
         b.setTextSize(14);
-        b.setTextColor(ACCENT_DARK);
+        b.setTextColor(SECONDARY_TEXT);
+        b.setTypeface(Typeface.DEFAULT_BOLD);
         GradientDrawable d = new GradientDrawable();
         d.setCornerRadius(dp(12));
-        d.setColor(SURFACE);
-        d.setStroke(dp(1), ACCENT_DARK);
+        d.setColor(SECONDARY_BG);
+        d.setStroke(dp(2), SECONDARY_BORDER);
         b.setBackground(d);
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, dp(44));
         lp.setMargins(0, dp(6), 0, dp(6));
         b.setLayoutParams(lp);
         return b;
+    }
+
+    /** Interruptor com estado visivel nos dois temas. */
+    private void styleSwitch(Switch sw) {
+        android.content.res.ColorStateList thumb = new android.content.res.ColorStateList(
+                new int[][]{{android.R.attr.state_checked}, {}},
+                new int[]{Color.WHITE, darkTheme ? 0xFFD7E8EA : 0xFFFFFFFF});
+        android.content.res.ColorStateList track = new android.content.res.ColorStateList(
+                new int[][]{{android.R.attr.state_checked}, {}},
+                new int[]{SWITCH_ON, SWITCH_OFF});
+        sw.setThumbTintList(thumb);
+        sw.setTrackTintList(track);
     }
 
     private void toast(String message) {

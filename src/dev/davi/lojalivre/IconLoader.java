@@ -19,57 +19,137 @@ import java.io.InputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.security.MessageDigest;
+import java.util.ArrayList;
 import java.util.List;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.PriorityBlockingQueue;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * Icones reais do repositorio, com cache em memoria e disco.
- * Tenta todas as URLs candidatas (densidades + icone localizado):
- * muitos apps recentes nao tem o campo icon principal, so o localizado,
- * e era isso que deixava a lista cheia de placeholders.
+ * Tenta todas as URLs candidatas (densidades + icone localizado): muitos
+ * apps recentes nao tem o campo icon principal, so o localizado.
+ *
+ * 0.7.1 (desempenho): antes cada exibicao de linha enfileirava um download
+ * novo, sem deduplicar, sem prioridade e sem limite: rolar/digitar
+ * enchia a fila com centenas de tarefas obsoletas (cada uma tentando ate
+ * 7 URLs com timeouts de 10-15 s) e o icone da pagina do app esperava
+ * atras de todas. Agora: uma tarefa por pacote (quem mais pedir espera
+ * na mesma), fila com prioridade (pagina do app fura a fila), teto de
+ * tarefas esperando, falha lembrada por 60 s para nao martelar a rede a
+ * cada rolagem e decode ja no tamanho exibido.
  */
 public class IconLoader {
     // paleta da logo DroidLivre
     static final int[] FACETS = {0xFF008DFF, 0xFF23CB4E, 0xFFFF2E2C, 0xFFFFD404};
     static final int PETROL = 0xFF06373B;
+    private static final int MAX_QUEUED = 140;
+    private static final long FAILURE_TTL_MS = 60_000;
+    private static final int TARGET_PX = 192; // maior exibicao: 84dp
 
     private final File dir;
-    private final ExecutorService pool = Executors.newFixedThreadPool(4);
+    private final ThreadPoolExecutor pool;
     private final Handler main = new Handler(Looper.getMainLooper());
     private final LruCache<String, Bitmap> memory = new LruCache<String, Bitmap>(8 * 1024 * 1024) {
         @Override protected int sizeOf(String key, Bitmap value) { return value.getByteCount(); }
     };
+    /** pacote -> telas esperando o mesmo icone (dedupe). */
+    private final Map<String, List<ImageView>> waiting = new ConcurrentHashMap<>();
+    /** pacote -> quando falhou (nao retentar a cada rolagem). */
+    private final Map<String, Long> failures = new ConcurrentHashMap<>();
+    private final AtomicLong sequence = new AtomicLong();
+
+    private class IconTask implements Runnable, Comparable<IconTask> {
+        final AppEntry entry;
+        final boolean priority;
+        final long seq = sequence.incrementAndGet();
+
+        IconTask(AppEntry entry, boolean priority) {
+            this.entry = entry;
+            this.priority = priority;
+        }
+
+        @Override public int compareTo(IconTask other) {
+            if (priority != other.priority) return priority ? -1 : 1;
+            return Long.compare(seq, other.seq);
+        }
+
+        @Override public void run() { fetch(entry); }
+    }
 
     public IconLoader(Context context) {
         dir = new File(context.getCacheDir(), "icons");
         if (!dir.exists()) dir.mkdirs();
+        pool = new ThreadPoolExecutor(3, 3, 30, TimeUnit.SECONDS,
+                new PriorityBlockingQueue<Runnable>());
+        pool.allowCoreThreadTimeOut(true);
     }
 
-    public void load(final AppEntry entry, final ImageView view) {
-        final List<String> urls = entry.iconUrls();
-        final String tag = entry.packageName + "|" + (urls.isEmpty() ? "" : urls.get(0));
-        view.setTag(tag);
-        if (urls.isEmpty()) { view.setImageBitmap(placeholder(entry)); return; }
-        for (String url : urls) {
-            Bitmap cached = memory.get(url);
-            if (cached != null) { view.setImageBitmap(cached); return; }
-        }
+    public void load(AppEntry entry, ImageView view) {
+        load(entry, view, false);
+    }
+
+    public void load(final AppEntry entry, final ImageView view, boolean priority) {
+        final String key = entry.packageName;
+        view.setTag(key);
+        Bitmap cached = memory.get(key);
+        if (cached != null) { view.setImageBitmap(cached); return; }
         view.setImageBitmap(placeholder(entry));
-        pool.execute(new Runnable() {
+        List<String> urls = entry.iconUrls();
+        if (urls.isEmpty()) return;
+        Long failedAt = failures.get(key);
+        if (!priority && failedAt != null
+                && System.currentTimeMillis() - failedAt < FAILURE_TTL_MS) return;
+
+        List<ImageView> views = waiting.get(key);
+        if (views != null) {
+            synchronized (views) {
+                if (!views.contains(view)) views.add(view);
+            }
+            return; // ja tem download andando para este pacote
+        }
+        if (!priority && pool.getQueue().size() >= MAX_QUEUED) {
+            return; // fila cheia de coisa obsoleta: placeholder fica, proximo bind tenta
+        }
+        List<ImageView> fresh = new ArrayList<>();
+        fresh.add(view);
+        if (waiting.putIfAbsent(key, fresh) != null) {
+            List<ImageView> existing = waiting.get(key);
+            if (existing != null) {
+                synchronized (existing) {
+                    if (!existing.contains(view)) existing.add(view);
+                }
+            }
+            return;
+        }
+        pool.execute(new IconTask(entry, priority));
+    }
+
+    private void fetch(AppEntry entry) {
+        final String key = entry.packageName;
+        Bitmap bmp = null;
+        for (String url : entry.iconUrls()) {
+            bmp = loadBitmap(url);
+            if (bmp != null) break;
+        }
+        final List<ImageView> views = waiting.remove(key);
+        if (bmp == null) {
+            failures.put(key, System.currentTimeMillis());
+            return;
+        }
+        failures.remove(key);
+        memory.put(key, bmp);
+        final Bitmap result = bmp;
+        main.post(new Runnable() {
             @Override public void run() {
-                // sem cache negativo: se todas falharem agora, a proxima
-                // exibicao tenta de novo (rede pode ter voltado)
-                for (String url : urls) {
-                    final Bitmap bmp = loadBitmap(url);
-                    if (bmp == null) continue;
-                    memory.put(url, bmp);
-                    main.post(new Runnable() {
-                        @Override public void run() {
-                            if (tag.equals(view.getTag())) view.setImageBitmap(bmp);
-                        }
-                    });
-                    return;
+                if (views == null) return;
+                synchronized (views) {
+                    for (ImageView v : views) {
+                        if (key.equals(v.getTag())) v.setImageBitmap(result);
+                    }
                 }
             }
         });
@@ -111,9 +191,9 @@ public class IconLoader {
                 f.delete(); // arquivo corrompido nao fica preso no cache
             }
             HttpURLConnection conn = (HttpURLConnection) new URL(url).openConnection();
-            conn.setConnectTimeout(10000);
-            conn.setReadTimeout(15000);
-            conn.setRequestProperty("User-Agent", "DroidLivre/0.6.0 (Android)");
+            conn.setConnectTimeout(6000);
+            conn.setReadTimeout(8000);
+            conn.setRequestProperty("User-Agent", "DroidLivre/0.7.1 (Android)");
             conn.setInstanceFollowRedirects(true);
             if (conn.getResponseCode() != 200) { conn.disconnect(); return null; }
             File tmp = new File(dir, f.getName() + ".part");
@@ -134,11 +214,24 @@ public class IconLoader {
         }
     }
 
+    /** Decode ja perto do tamanho exibido: nao carrega icone gigante. */
     private Bitmap decode(File f) {
-        try (InputStream in = new FileInputStream(f)) {
+        try {
+            BitmapFactory.Options bounds = new BitmapFactory.Options();
+            bounds.inJustDecodeBounds = true;
+            try (InputStream in = new FileInputStream(f)) {
+                BitmapFactory.decodeStream(in, null, bounds);
+            }
+            int sample = 1;
+            int w = bounds.outWidth, h = bounds.outHeight;
+            while (w / (sample * 2) >= TARGET_PX || h / (sample * 2) >= TARGET_PX) {
+                sample *= 2;
+            }
             BitmapFactory.Options opts = new BitmapFactory.Options();
-            opts.inSampleSize = 2; // icones sob demanda, leves para listas
-            return BitmapFactory.decodeStream(in, null, opts);
+            opts.inSampleSize = sample;
+            try (InputStream in = new FileInputStream(f)) {
+                return BitmapFactory.decodeStream(in, null, opts);
+            }
         } catch (Exception e) {
             return null;
         }
