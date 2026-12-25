@@ -28,7 +28,7 @@ public class GithubSource {
         }
     }
 
-    // Verificados na VM em 24/12/2026: release mais recente com asset .apk.
+    // Verificados na VM em 24-25/12/2026: release mais recente com APK.
     public static final Project[] CURATED = {
         new Project("ImranR98/Obtainium", "dev.imranr.obtainium", "Obtainium",
                 "Atualiza apps direto das releases do GitHub", "App Store & Updater", "GPL-3.0"),
@@ -64,6 +64,41 @@ public class GithubSource {
                 "Sincroniza pastas entre aparelhos", "Connectivity", "MPL-2.0"),
         new Project("bitwarden/mobile", "com.x8bit.bitwarden", "Bitwarden",
                 "Gerenciador de senhas oficial", "Security", "GPL-3.0"),
+        new Project("immich-app/immich", "app.alextran.immich", "Immich",
+                "Fotos e videos no seu proprio servidor", "Multimedia", "AGPL-3.0"),
+        new Project("jellyfin/jellyfin-android", "org.jellyfin.mobile", "Jellyfin",
+                "Cliente do servidor de midia Jellyfin", "Multimedia", "GPL-2.0"),
+        new Project("organicmaps/organicmaps", "app.organicmaps", "Organic Maps",
+                "Mapas offline livres, sem rastreio", "Navigation", "Apache-2.0"),
+        new Project("thunderbird/thunderbird-android", "com.fsck.k9", "Thunderbird",
+                "E-mail livre (K-9 Mail)", "Internet", "Apache-2.0"),
+        new Project("Kunzisoft/KeePassDX", "com.kunzisoft.keepass.libre", "KeePassDX",
+                "Cofre de senhas KeePass no celular", "Security", "GPL-3.0"),
+        new Project("beemdevelopment/Aegis", "com.beemdevelopment.aegis", "Aegis",
+                "Autenticador de dois fatores livre", "Security", "GPL-3.0"),
+        new Project("KRTirtho/spotube", "oss.krtirtho.spotube", "Spotube",
+                "Musica livre com cara de streaming", "Multimedia", "BSD-4-Clause"),
+        new Project("recloudstream/cloudstream", "com.lagradost.cloudstream3", "CloudStream",
+                "Filmes e series de fontes livres", "Multimedia", "GPL-3.0"),
+        new Project("FossifyOrg/Calendar", "org.fossify.calendar", "Fossify Calendar",
+                "Calendario sem rastreio", "System", "GPL-3.0"),
+        new Project("FossifyOrg/File-Manager", "org.fossify.filemanager", "Fossify File Manager",
+                "Arquivos sem rastreio", "System", "GPL-3.0"),
+        new Project("FossifyOrg/Messages", "org.fossify.messages", "Fossify Messages",
+                "SMS sem rastreio", "Messaging", "GPL-3.0"),
+        new Project("florisboard/florisboard", "dev.patrickgold.florisboard", "FlorisBoard",
+                "Teclado livre e personalizavel", "Writing", "Apache-2.0"),
+        new Project("samolego/Canta", "io.github.samolego.canta", "Canta",
+                "Remove apps do sistema com Shizuku", "System", "GPL-3.0"),
+        new Project("MuntashirAkon/AppManager", "io.github.muntashirakon.AppManager", "App Manager",
+                "Gerenciador avancado de apps", "System", "GPL-3.0"),
+        new Project("celzero/rethink-app", "com.celzero.bravedns", "RethinkDNS",
+                "Firewall e DNS privado sem root", "Security", "Apache-2.0"),
+        new Project("koreader/koreader", "org.koreader.launcher", "KOReader",
+                "Leitor de livros e PDFs poderoso", "Reading", "AGPL-3.0"),
+        new Project("00-Evan/shattered-pixel-dungeon", "com.shatteredpixel.shatteredpixeldungeon",
+                "Shattered Pixel Dungeon", "Roguelike livre muito bem avaliado",
+                "Puzzle Game", "GPL-3.0"),
     };
 
     public interface Progress { void onStatus(String message); }
@@ -107,7 +142,7 @@ public class GithubSource {
         HttpURLConnection conn = (HttpURLConnection) new URL(url).openConnection();
         conn.setConnectTimeout(15000);
         conn.setReadTimeout(30000);
-        conn.setRequestProperty("User-Agent", "DroidLivre/0.7.1 (Android)");
+        conn.setRequestProperty("User-Agent", "DroidLivre/0.8.0 (Android)");
         conn.setRequestProperty("Accept", "application/vnd.github+json");
         int code = conn.getResponseCode();
         if (code == 403 || code == 429) { conn.disconnect(); throw new RateLimit(); }
@@ -225,6 +260,10 @@ public class GithubSource {
         if (n.contains("fdroid")) s -= 15;
         if (n.contains("apksigner")) s -= 40;
         if (n.contains("google-play") || n.contains("play-store")) s -= 20;
+        if (n.contains("libre") || n.contains("generic") || n.contains("foss")
+                || n.contains("stable") || n.contains("core")) s += 8;
+        if (n.contains("proprietary") || n.contains("gplay") || n.contains("huawei")
+                || n.contains("preview") || n.contains("-pro") || n.contains("full")) s -= 12;
         return s;
     }
 
@@ -303,6 +342,200 @@ public class GithubSource {
             }
         }
         return sb.toString();
+    }
+
+
+    // ---------- 0.8.0: repositorio de verdade dentro da loja ----------
+
+    /** Metadados publicos de um repositorio (busca e pagina do app). */
+    public static class RepoInfo {
+        public String repo = "", description = "", language = "", license = "";
+        public String avatarUrl = "", defaultBranch = "main";
+        public long stars = -1, updatedAt = 0;
+    }
+
+    private static String httpGet(String url, String accept) throws IOException {
+        HttpURLConnection conn = (HttpURLConnection) new URL(url).openConnection();
+        conn.setConnectTimeout(12000);
+        conn.setReadTimeout(20000);
+        conn.setRequestProperty("User-Agent", "DroidLivre/0.8.0 (Android)");
+        if (accept != null) conn.setRequestProperty("Accept", accept);
+        int code = conn.getResponseCode();
+        if (code == 403 || code == 429) {
+            conn.disconnect();
+            throw new IOException("O GitHub limitou as consultas por agora "
+                    + "(rate limit). Tente de novo daqui a pouco.");
+        }
+        if (code == 404) { conn.disconnect(); throw new IOException("Nao encontrado no GitHub (404)."); }
+        if (code != 200) { conn.disconnect(); throw new IOException("GitHub HTTP " + code); }
+        StringBuilder sb = new StringBuilder();
+        try (InputStream in = conn.getInputStream();
+             BufferedReader r = new BufferedReader(
+                     new InputStreamReader(in, StandardCharsets.UTF_8))) {
+            char[] buf = new char[8192];
+            int n;
+            while ((n = r.read(buf)) >= 0) {
+                sb.append(buf, 0, n);
+                if (sb.length() > 2_000_000) break; // README gigante nao trava
+            }
+        } finally {
+            conn.disconnect();
+        }
+        return sb.toString();
+    }
+
+    /** Busca repositorios na API publica, ordenados por estrelas. */
+    public static List<RepoInfo> searchRepos(String query) throws IOException {
+        String q = java.net.URLEncoder.encode(
+                query.trim() + " in:name,description", "UTF-8");
+        String json = httpGet("https://api.github.com/search/repositories?q=" + q
+                + "&sort=stars&order=desc&per_page=20",
+                "application/vnd.github+json");
+        return parseSearchResults(json);
+    }
+
+    /** Parse da resposta de busca (testavel na JVM). */
+    public static List<RepoInfo> parseSearchResults(String json) {
+        List<RepoInfo> out = new ArrayList<>();
+        for (String obj : topLevelObjects(json, "items")) {
+            RepoInfo info = parseRepoObject(obj);
+            if (!info.repo.isEmpty()) out.add(info);
+            if (out.size() >= 20) break;
+        }
+        return out;
+    }
+
+    /** Metadados de um repositorio (estrelas, linguagem, licenca...). */
+    public static RepoInfo fetchRepoInfo(String repo) throws IOException {
+        String json = httpGet("https://api.github.com/repos/" + repo,
+                "application/vnd.github+json");
+        return parseRepoObject(json);
+    }
+
+    static RepoInfo parseRepoObject(String json) {
+        RepoInfo info = new RepoInfo();
+        info.repo = jsonString(json, "full_name");
+        info.description = jsonString(json, "description");
+        info.language = jsonString(json, "language");
+        info.defaultBranch = jsonString(json, "default_branch");
+        if (info.defaultBranch.isEmpty()) info.defaultBranch = "main";
+        Matcher sm = Pattern.compile("\"stargazers_count\"\\s*:\\s*(\\d+)").matcher(json);
+        if (sm.find()) {
+            try { info.stars = Long.parseLong(sm.group(1)); } catch (Exception ignored) { }
+        }
+        info.updatedAt = parseDate(jsonString(json, "pushed_at"));
+        int lic = json.indexOf("\"license\"");
+        if (lic >= 0) {
+            String tail = json.substring(lic, Math.min(json.length(), lic + 400));
+            info.license = jsonString(tail, "spdx_id");
+            if ("NOASSERTION".equals(info.license)) info.license = "";
+        }
+        int owner = json.indexOf("\"owner\"");
+        if (owner >= 0) {
+            String tail = json.substring(owner, Math.min(json.length(), owner + 800));
+            info.avatarUrl = jsonString(tail, "avatar_url");
+        }
+        if (info.avatarUrl.isEmpty() && info.repo.contains("/")) {
+            info.avatarUrl = "https://github.com/"
+                    + info.repo.substring(0, info.repo.indexOf('/')) + ".png?size=128";
+        }
+        return info;
+    }
+
+    /** Objetos de primeiro nivel dentro de um array JSON nomeado. */
+    static List<String> topLevelObjects(String json, String arrayKey) {
+        List<String> out = new ArrayList<>();
+        int idx = json.indexOf("\"" + arrayKey + "\"");
+        if (idx < 0) return out;
+        int arr = json.indexOf('[', idx);
+        if (arr < 0) return out;
+        int i = arr + 1;
+        while (i < json.length()) {
+            int open = json.indexOf('{', i);
+            int closeArr = json.indexOf(']', i);
+            if (open < 0 || (closeArr >= 0 && closeArr < open)) break;
+            int depth = 0;
+            boolean inStr = false, esc = false;
+            int j = open;
+            for (; j < json.length(); j++) {
+                char c = json.charAt(j);
+                if (inStr) {
+                    if (esc) esc = false;
+                    else if (c == '\\') esc = true;
+                    else if (c == '"') inStr = false;
+                } else if (c == '"') inStr = true;
+                else if (c == '{') depth++;
+                else if (c == '}' && --depth == 0) break;
+            }
+            if (j >= json.length()) break;
+            out.add(json.substring(open, j + 1));
+            i = j + 1;
+        }
+        return out;
+    }
+
+    /** Imagens do README como capturas (sem badges/logos pequenos). */
+    public static List<String> fetchReadmeImages(String repo, String branch)
+            throws IOException {
+        String md = httpGet("https://api.github.com/repos/" + repo + "/readme",
+                "application/vnd.github.raw+json");
+        return extractReadmeImages(md, repo, branch);
+    }
+
+    public static List<String> extractReadmeImages(String md, String repo, String branch) {
+        List<String> out = new ArrayList<>();
+        if (md == null) return out;
+        Pattern p = Pattern.compile(
+                "!\\[[^\\]]*\\]\\(([^)\\s]+)[^)]*\\)|<img[^>]+src=[\"']([^\"']+)[\"']",
+                Pattern.CASE_INSENSITIVE);
+        Matcher m = p.matcher(md);
+        while (m.find() && out.size() < 8) {
+            String url = m.group(1) != null ? m.group(1) : m.group(2);
+            if (url == null) continue;
+            url = url.trim();
+            String lower = url.toLowerCase(Locale.ROOT);
+            if (lower.contains("shields.io") || lower.contains("badge")
+                    || lower.contains("img.shields") || lower.endsWith(".svg")
+                    || lower.contains("github.com/user-attachments") == false
+                    && (lower.contains("logo") || lower.contains("icon"))) {
+                // badges e logos nao sao capturas de tela
+                if (!lower.contains("screenshot") && !lower.contains("screen")) continue;
+            }
+            if (url.startsWith("http://")) continue;
+            if (!url.startsWith("https://")) {
+                String rel = url.startsWith("./") ? url.substring(2) : url;
+                if (rel.startsWith("/")) rel = rel.substring(1);
+                url = "https://raw.githubusercontent.com/" + repo + "/"
+                        + (branch == null || branch.isEmpty() ? "main" : branch)
+                        + "/" + rel;
+            } else if (url.contains("github.com/") && url.contains("/blob/")) {
+                url = url.replace("github.com/", "raw.githubusercontent.com/")
+                        .replace("/blob/", "/");
+            }
+            if (!out.contains(url)) out.add(url);
+        }
+        return out;
+    }
+
+    /** Confere se o repositorio tem APK na release e devolve o app. */
+    public static AppEntry checkRepoHasApk(RepoInfo info) throws IOException {
+        String name = info.repo.contains("/")
+                ? info.repo.substring(info.repo.indexOf('/') + 1) : info.repo;
+        Project p = new Project(info.repo,
+                "github." + info.repo.toLowerCase(Locale.ROOT)
+                        .replaceAll("[^a-z0-9]+", "."),
+                name,
+                info.description.isEmpty()
+                        ? "App do repositorio " + info.repo + " no GitHub"
+                        : info.description,
+                "System", info.license);
+        AppEntry e = fetchOne(p);
+        if (e != null) {
+            e.githubStars = info.stars;
+            e.githubLanguage = info.language;
+            e.githubDescription = info.description;
+        }
+        return e;
     }
 
     /** Valida "dono/repo" ou URL github.com/dono/repo. */

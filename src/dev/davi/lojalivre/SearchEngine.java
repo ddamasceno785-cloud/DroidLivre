@@ -4,6 +4,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.List;
+import java.util.Set;
 
 /**
  * Busca no catalogo (0.7.1), feita para rodar em segundo plano.
@@ -23,6 +24,15 @@ public class SearchEngine {
 
     public interface Cancel {
         boolean cancelled();
+    }
+
+    /** Filtros e ordenacao da pesquisa avancada (0.8.0). */
+    public static class Options {
+        public String source = "";       // "" = tudo, "github", "fdroid"
+        public String category = "";     // categoria do indice ou ""
+        public boolean installedOnly = false;
+        public Set<String> installed = null;
+        public String sort = "relevancia"; // relevancia|recentes|nome|tamanho
     }
 
     public static class Result {
@@ -46,6 +56,12 @@ public class SearchEngine {
      */
     public static Result search(List<AppEntry> catalog, String rawQuery,
                                 Recommender rec, long now, Cancel cancel) {
+        return search(catalog, rawQuery, rec, now, cancel, null);
+    }
+
+    public static Result search(List<AppEntry> catalog, String rawQuery,
+                                Recommender rec, long now, Cancel cancel,
+                                Options options) {
         String folded = AppEntry.fold(rawQuery == null ? "" : rawQuery.trim());
         if (folded.isEmpty()) return new Result(new ArrayList<AppEntry>(), false);
         String[] tokens = folded.split("\\s+");
@@ -57,6 +73,12 @@ public class SearchEngine {
         for (AppEntry e : catalog) {
             if (cancel != null && (++scanned & 511) == 0 && cancel.cancelled()) {
                 return new Result(new ArrayList<AppEntry>(), true);
+            }
+            if (options != null) {
+                if (!options.source.isEmpty() && !options.source.equals(e.source)) continue;
+                if (!options.category.isEmpty() && !e.categories.contains(options.category)) continue;
+                if (options.installedOnly && (options.installed == null
+                        || !options.installed.contains(e.packageName))) continue;
             }
             if (e.searchText == null || e.searchText.isEmpty()) e.prepareSearchText();
             double relevance = relevance(e, folded, tokens);
@@ -78,17 +100,49 @@ public class SearchEngine {
         }
         List<Integer> order = new ArrayList<>(matches.size());
         for (int i = 0; i < matches.size(); i++) order.add(i);
+        final String sort = options == null ? "relevancia" : options.sort;
         Collections.sort(order, new Comparator<Integer>() {
             @Override public int compare(Integer a, Integer b) {
+                AppEntry ea = matches.get(a), eb = matches.get(b);
+                if ("recentes".equals(sort)) {
+                    int c = Long.compare(eb.lastUpdated, ea.lastUpdated);
+                    if (c != 0) return c;
+                } else if ("nome".equals(sort)) {
+                    int c = ea.nameFolded.compareTo(eb.nameFolded);
+                    if (c != 0) return c;
+                } else if ("tamanho".equals(sort)) {
+                    int c = Long.compare(ea.size, eb.size);
+                    if (c != 0) return c;
+                }
                 int c = Double.compare(scores.get(b), scores.get(a));
                 if (c != 0) return c;
-                return Long.compare(matches.get(b).lastUpdated,
-                        matches.get(a).lastUpdated);
+                return Long.compare(eb.lastUpdated, ea.lastUpdated);
             }
         });
         List<AppEntry> out = new ArrayList<>(matches.size());
         for (int idx : order) out.add(matches.get(idx));
         return new Result(out, false);
+    }
+
+    /** Sugestoes enquanto digita: nomes que comecam com o texto (0.8.0). */
+    public static List<String> suggest(List<AppEntry> catalog, String rawQuery, int limit) {
+        List<String> out = new ArrayList<>();
+        String folded = AppEntry.fold(rawQuery == null ? "" : rawQuery.trim());
+        if (folded.length() < 2) return out;
+        java.util.Set<String> seen = new java.util.HashSet<>();
+        // primeiro quem comeca com o texto, depois quem contem
+        for (int pass = 0; pass < 2 && out.size() < limit; pass++) {
+            for (AppEntry e : catalog) {
+                if (e.nameFolded == null || e.nameFolded.isEmpty()) e.prepareSearchText();
+                boolean hit = pass == 0 ? e.nameFolded.startsWith(folded)
+                        : e.nameFolded.contains(folded);
+                if (hit && seen.add(e.nameFolded)) {
+                    out.add(e.displayName());
+                    if (out.size() >= limit) break;
+                }
+            }
+        }
+        return out;
     }
 
     /** -1 = nao casa; maior = mais relevante. Todos os termos precisam casar. */

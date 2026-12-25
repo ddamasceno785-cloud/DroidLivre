@@ -72,8 +72,12 @@ public class IndexParser {
         e.repoBase = repoBase;
         e.repoName = repoName;
         // candidatos de idioma: pt-BR > pt > en-US > primeiro
-        String[][] loc = new String[4][5]; // name, summary, description, whatsNew, icon
+        String[][] loc = new String[4][6]; // name, summary, description, whatsNew, icon, featureGraphic
         String[] locLang = new String[4];
+        @SuppressWarnings("unchecked")
+        List<String>[] locShots = new List[4];
+        @SuppressWarnings("unchecked")
+        List<String>[] locTabletShots = new List[4];
         json.expect('{');
         if (!json.consume('}')) {
             while (true) {
@@ -96,7 +100,7 @@ public class IndexParser {
                     case "lastUpdated": e.lastUpdated = json.readLong(); break;
                     case "added": e.added = json.readLong(); break;
                     case "categories": e.categories = readStringArray(json); break;
-                    case "localized": parseLocalized(json, loc, locLang); break;
+                    case "localized": parseLocalized(json, loc, locLang, locShots, locTabletShots); break;
                     default: json.skipValue(); break;
                 }
                 if (json.consume(',')) continue;
@@ -113,6 +117,30 @@ public class IndexParser {
                 if (!e.name.isEmpty() && !e.summary.isEmpty()) break;
             }
         }
+        // capturas de tela: primeiro idioma preferido que tiver (0.8.0).
+        // URL publica: <repo>/<pacote>/<locale>/phoneScreenshots/<arquivo>
+        for (int i = 0; i < 4; i++) {
+            List<String> shots = locShots[i] != null && !locShots[i].isEmpty()
+                    ? locShots[i] : locTabletShots[i];
+            if (shots != null && !shots.isEmpty() && locLang[i] != null) {
+                String kind = shots == locShots[i] ? "phoneScreenshots" : "sevenInchScreenshots";
+                for (String file : shots) {
+                    if (e.screenshots.size() >= 10) break;
+                    if (file != null && !file.isEmpty()) {
+                        e.screenshots.add(repoBase + "/" + e.packageName + "/"
+                                + locLang[i] + "/" + kind + "/" + file);
+                    }
+                }
+                break;
+            }
+        }
+        for (int i = 0; i < 4; i++) {
+            if (loc[i][5] != null && !loc[i][5].isEmpty() && locLang[i] != null) {
+                e.featureGraphic = repoBase + "/" + e.packageName + "/"
+                        + locLang[i] + "/" + loc[i][5];
+                break;
+            }
+        }
         // icone localizado: primeiro idioma preferido que tiver um
         for (int i = 0; i < 4; i++) {
             if (loc[i][4] != null && !loc[i][4].isEmpty()) {
@@ -125,7 +153,9 @@ public class IndexParser {
         return e;
     }
 
-    private void parseLocalized(MiniJson json, String[][] loc, String[] locLang) throws IOException {
+    private void parseLocalized(MiniJson json, String[][] loc, String[] locLang,
+                                List<String>[] locShots,
+                                List<String>[] locTabletShots) throws IOException {
         if (json.peekChar() != '{') { json.skipValue(); return; }
         json.expect('{');
         if (json.consume('}')) return;
@@ -139,7 +169,7 @@ public class IndexParser {
             else slot = 3;
             if (slot < 3 || loc[3][0] == null) {
                 if (locLang[slot] == null) locLang[slot] = locale;
-                parseLocaleFields(json, loc[slot]);
+                parseLocaleFields(json, loc[slot], locShots, locTabletShots, slot);
             } else {
                 json.skipValue();
             }
@@ -149,7 +179,9 @@ public class IndexParser {
         }
     }
 
-    private void parseLocaleFields(MiniJson json, String[] fields) throws IOException {
+    private void parseLocaleFields(MiniJson json, String[] fields,
+                                   List<String>[] locShots,
+                                   List<String>[] locTabletShots, int slot) throws IOException {
         if (json.peekChar() != '{') { json.skipValue(); return; }
         json.expect('{');
         if (json.consume('}')) return;
@@ -162,6 +194,16 @@ public class IndexParser {
                 case "description": fields[2] = truncate(json.readScalarAsString(), 3000); break;
                 case "whatsNew": fields[3] = truncate(json.readScalarAsString(), 1500); break;
                 case "icon": fields[4] = json.readScalarAsString(); break;
+                case "featureGraphic": fields[5] = json.readScalarAsString(); break;
+                case "phoneScreenshots":
+                    if (locShots[slot] == null) locShots[slot] = readStringArray(json);
+                    else json.skipValue();
+                    break;
+                case "sevenInchScreenshots":
+                case "tenInchScreenshots":
+                    if (locTabletShots[slot] == null) locTabletShots[slot] = readStringArray(json);
+                    else json.skipValue();
+                    break;
                 default: json.skipValue(); break;
             }
             if (json.consume(',')) continue;

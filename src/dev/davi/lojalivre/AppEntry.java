@@ -39,6 +39,13 @@ public class AppEntry {
     public String downloadUrl = "";   // URL direta do APK (GitHub)
     public String iconDirect = "";    // URL direta do icone (GitHub)
     public String githubRepo = "";    // dono/repo quando source=github
+    /** Capturas de tela (URLs completas) e arte de destaque (0.8.0). */
+    public List<String> screenshots = new ArrayList<>();
+    public String featureGraphic = "";
+    /** Metadados do repositorio GitHub, preenchidos sob demanda (0.8.0). */
+    public long githubStars = -1;
+    public String githubLanguage = "";
+    public String githubDescription = "";
     /** Indice de busca pre-computado fora da thread principal (0.7.1):
      *  nome/pacote/resumo/autor/categorias sem acento e em minusculas,
      *  nome normalizado separado (relevancia) e termos do recomendador.

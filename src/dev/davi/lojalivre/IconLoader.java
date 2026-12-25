@@ -51,6 +51,13 @@ public class IconLoader {
     private static final int TARGET_PX = 192; // maior exibicao: 84dp
 
     private final File dir;
+    private final File shotsDir;
+    private final LruCache<String, Bitmap> shotMemory =
+            new LruCache<String, Bitmap>(12 * 1024 * 1024) {
+                @Override protected int sizeOf(String key, Bitmap value) {
+                    return value.getByteCount();
+                }
+            };
     private final ThreadPoolExecutor pool;
     private final Handler main = new Handler(Looper.getMainLooper());
     private final LruCache<String, Bitmap> memory = new LruCache<String, Bitmap>(8 * 1024 * 1024) {
@@ -83,6 +90,8 @@ public class IconLoader {
     public IconLoader(Context context) {
         dir = new File(context.getCacheDir(), "icons");
         if (!dir.exists()) dir.mkdirs();
+        shotsDir = new File(context.getCacheDir(), "shots");
+        if (!shotsDir.exists()) shotsDir.mkdirs();
         pool = new ThreadPoolExecutor(3, 3, 30, TimeUnit.SECONDS,
                 new PriorityBlockingQueue<Runnable>());
         pool.allowCoreThreadTimeOut(true);
@@ -128,11 +137,61 @@ public class IconLoader {
         pool.execute(new IconTask(entry, priority));
     }
 
+
+    /**
+     * Imagem generica por URL (capturas de tela, arte de destaque, avatar
+     * do GitHub) com cache em memoria/disco e decode no tamanho exibido.
+     * Placeholder petroleo imediato; nunca trava a tela (0.8.0).
+     */
+    public void loadUrl(final String url, final ImageView view, final int targetPx) {
+        if (url == null || url.isEmpty()) { view.setImageBitmap(null); return; }
+        final String key = url + "@" + targetPx;
+        view.setTag(key);
+        Bitmap cached = shotMemory.get(key);
+        if (cached != null) { view.setImageBitmap(cached); return; }
+        view.setImageBitmap(shotPlaceholder());
+        pool.execute(new Runnable() {
+            @Override public void run() {
+                final Bitmap bmp = loadBitmap(url, shotsDir, targetPx);
+                if (bmp == null) return;
+                shotMemory.put(key, bmp);
+                main.post(new Runnable() {
+                    @Override public void run() {
+                        if (key.equals(view.getTag())) {
+                            view.setImageBitmap(bmp);
+                            view.setAlpha(0f);
+                            view.animate().alpha(1f).setDuration(220).start();
+                        }
+                    }
+                });
+            }
+        });
+    }
+
+    private Bitmap shotPlaceholderBmp;
+    private Bitmap shotPlaceholder() {
+        if (shotPlaceholderBmp != null) return shotPlaceholderBmp;
+        Bitmap bmp = Bitmap.createBitmap(120, 200, Bitmap.Config.ARGB_8888);
+        Canvas canvas = new Canvas(bmp);
+        Paint bg = new Paint(Paint.ANTI_ALIAS_FLAG);
+        bg.setColor(PETROL);
+        canvas.drawRoundRect(0, 0, 120, 200, 14, 14, bg);
+        Paint stripe = new Paint(Paint.ANTI_ALIAS_FLAG);
+        int x = 0;
+        for (int facet : FACETS) {
+            stripe.setColor(facet);
+            canvas.drawRect(x, 188, x + 30, 200, stripe);
+            x += 30;
+        }
+        shotPlaceholderBmp = bmp;
+        return bmp;
+    }
+
     private void fetch(AppEntry entry) {
         final String key = entry.packageName;
         Bitmap bmp = null;
         for (String url : entry.iconUrls()) {
-            bmp = loadBitmap(url);
+            bmp = loadBitmap(url, dir, TARGET_PX);
             if (bmp != null) break;
         }
         final List<ImageView> views = waiting.remove(key);
@@ -182,21 +241,21 @@ public class IconLoader {
         return bmp;
     }
 
-    private Bitmap loadBitmap(String url) {
-        File f = new File(dir, sha1(url) + ".img");
+    private Bitmap loadBitmap(String url, File cacheDir, int targetPx) {
+        File f = new File(cacheDir, sha1(url) + ".img");
         try {
             if (f.exists() && f.length() > 0) {
-                Bitmap b = decode(f);
+                Bitmap b = decode(f, targetPx);
                 if (b != null) return b;
                 f.delete(); // arquivo corrompido nao fica preso no cache
             }
             HttpURLConnection conn = (HttpURLConnection) new URL(url).openConnection();
             conn.setConnectTimeout(6000);
             conn.setReadTimeout(8000);
-            conn.setRequestProperty("User-Agent", "DroidLivre/0.7.1 (Android)");
+            conn.setRequestProperty("User-Agent", "DroidLivre/0.8.0 (Android)");
             conn.setInstanceFollowRedirects(true);
             if (conn.getResponseCode() != 200) { conn.disconnect(); return null; }
-            File tmp = new File(dir, f.getName() + ".part");
+            File tmp = new File(cacheDir, f.getName() + ".part");
             try (InputStream in = new BufferedInputStream(conn.getInputStream());
                  FileOutputStream out = new FileOutputStream(tmp)) {
                 byte[] buf = new byte[16384];
@@ -206,7 +265,7 @@ public class IconLoader {
                 conn.disconnect();
             }
             if (!tmp.renameTo(f)) { tmp.delete(); return null; }
-            Bitmap b = decode(f);
+            Bitmap b = decode(f, targetPx);
             if (b == null) f.delete();
             return b;
         } catch (Exception e) {
@@ -215,7 +274,7 @@ public class IconLoader {
     }
 
     /** Decode ja perto do tamanho exibido: nao carrega icone gigante. */
-    private Bitmap decode(File f) {
+    private Bitmap decode(File f, int targetPx) {
         try {
             BitmapFactory.Options bounds = new BitmapFactory.Options();
             bounds.inJustDecodeBounds = true;
@@ -224,7 +283,7 @@ public class IconLoader {
             }
             int sample = 1;
             int w = bounds.outWidth, h = bounds.outHeight;
-            while (w / (sample * 2) >= TARGET_PX || h / (sample * 2) >= TARGET_PX) {
+            while (w / (sample * 2) >= targetPx || h / (sample * 2) >= targetPx) {
                 sample *= 2;
             }
             BitmapFactory.Options opts = new BitmapFactory.Options();

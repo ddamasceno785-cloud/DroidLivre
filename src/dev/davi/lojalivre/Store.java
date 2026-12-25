@@ -32,7 +32,7 @@ import java.util.zip.GZIPInputStream;
 public class Store {
     public static final String FDROID_BASE = "https://f-droid.org/repo";
     public static final String IZZY_BASE = "https://apt.izzysoft.de/fdroid/repo";
-    private static final int CACHE_VERSION = 4;
+    private static final int CACHE_VERSION = 5;
 
     /** Uma loja/repositorio F-Droid dentro do app. */
     public static class Repo {
@@ -297,6 +297,11 @@ public class Store {
                 e.downloadUrl = in.readUTF();
                 e.iconDirect = in.readUTF();
                 e.githubRepo = in.readUTF();
+                e.screenshots = readList(in);
+                e.featureGraphic = in.readUTF();
+                e.githubStars = in.readLong();
+                e.githubLanguage = in.readUTF();
+                e.githubDescription = in.readUTF();
                 e.prepareSearchText();
                 list.add(e);
             }
@@ -347,6 +352,11 @@ public class Store {
                 out.writeUTF(safe(e.downloadUrl));
                 out.writeUTF(safe(e.iconDirect));
                 out.writeUTF(safe(e.githubRepo));
+                writeList(out, e.screenshots);
+                out.writeUTF(safe(e.featureGraphic));
+                out.writeLong(e.githubStars);
+                out.writeUTF(safe(e.githubLanguage));
+                out.writeUTF(safe(e.githubDescription));
             }
         }
         if (!tmp.renameTo(cacheFile())) throw new IOException("Nao foi possivel salvar o cache");
@@ -369,6 +379,67 @@ public class Store {
         List<String> list = new ArrayList<>(n);
         for (int i = 0; i < n; i++) list.add(in.readUTF());
         return list;
+    }
+
+
+    // ---------- 0.8.0: buscas recentes e cache da busca GitHub ----------
+    public List<String> recentSearches() {
+        List<String> out = new ArrayList<>();
+        String raw = prefs.getString("recent_searches", "");
+        if (raw != null) for (String line : raw.split("\n")) {
+            if (!line.trim().isEmpty()) out.add(line.trim());
+        }
+        return out;
+    }
+    public void recordRecentSearch(String query) {
+        String q = query == null ? "" : query.trim();
+        if (q.length() < 2) return;
+        List<String> list = recentSearches();
+        list.removeIf(x -> x.equalsIgnoreCase(q));
+        list.add(0, q);
+        while (list.size() > 8) list.remove(list.size() - 1);
+        prefs.edit().putString("recent_searches", String.join("\n", list)).apply();
+    }
+    public void clearRecentSearches() {
+        prefs.edit().remove("recent_searches").apply();
+    }
+
+    /** Cache de 1h da busca de repositorios (rate limit da API). */
+    public List<GithubSource.RepoInfo> cachedGithubSearch(String query) {
+        long at = prefs.getLong("gh_search_at", 0);
+        if (System.currentTimeMillis() - at > 60L * 60 * 1000) return null;
+        if (!query.trim().equalsIgnoreCase(prefs.getString("gh_search_q", ""))) return null;
+        String raw = prefs.getString("gh_search_results", "");
+        if (raw == null || raw.isEmpty()) return null;
+        List<GithubSource.RepoInfo> out = new ArrayList<>();
+        for (String line : raw.split("\n")) {
+            String[] parts = line.split(SEP, -1);
+            if (parts.length < 7) continue;
+            GithubSource.RepoInfo info = new GithubSource.RepoInfo();
+            info.repo = parts[0]; info.description = parts[1];
+            info.language = parts[2]; info.license = parts[3];
+            info.avatarUrl = parts[4]; info.defaultBranch = parts[5];
+            try { info.stars = Long.parseLong(parts[6]); } catch (Exception ignored) { }
+            out.add(info);
+        }
+        return out.isEmpty() ? null : out;
+    }
+    public void cacheGithubSearch(String query, List<GithubSource.RepoInfo> results) {
+        StringBuilder sb = new StringBuilder();
+        for (GithubSource.RepoInfo info : results) {
+            if (sb.length() > 0) sb.append("\n");
+            sb.append(clean(info.repo)).append(SEP).append(clean(info.description))
+                    .append(SEP).append(clean(info.language)).append(SEP)
+                    .append(clean(info.license)).append(SEP)
+                    .append(clean(info.avatarUrl)).append(SEP)
+                    .append(clean(info.defaultBranch)).append(SEP).append(info.stars);
+        }
+        prefs.edit().putString("gh_search_q", query.trim())
+                .putLong("gh_search_at", System.currentTimeMillis())
+                .putString("gh_search_results", sb.toString()).apply();
+    }
+    private static String clean(String s) {
+        return s == null ? "" : s.replace(SEP, " ").replace("\n", " ");
     }
 
     // ---------- sincronizacao ----------
@@ -607,6 +678,7 @@ public class Store {
         new File(context.getFilesDir(), "indice.cache.tmp").delete();
         deleteDir(new File(context.getCacheDir(), "apks"));
         deleteDir(new File(context.getCacheDir(), "icons"));
+        deleteDir(new File(context.getCacheDir(), "shots"));
         apps = new ArrayList<>();
         appsVersion++;
         lastSync = 0;
@@ -624,7 +696,7 @@ public class Store {
         HttpURLConnection conn = (HttpURLConnection) new URL(url).openConnection();
         conn.setConnectTimeout(15000);
         conn.setReadTimeout(30000);
-        conn.setRequestProperty("User-Agent", "DroidLivre/0.7.1 (Android)");
+        conn.setRequestProperty("User-Agent", "DroidLivre/0.8.0 (Android)");
         conn.setInstanceFollowRedirects(true);
         return conn;
     }

@@ -20,6 +20,9 @@ import android.os.Looper;
 import android.text.Editable;
 import android.text.TextWatcher;
 import android.view.Gravity;
+import android.view.MotionEvent;
+import android.view.animation.DecelerateInterpolator;
+import android.view.animation.OvershootInterpolator;
 import android.view.View;
 import android.view.ViewGroup;
 import android.widget.AbsListView;
@@ -38,6 +41,7 @@ import android.widget.ScrollView;
 import android.widget.Switch;
 import android.widget.TextView;
 import android.widget.Toast;
+import android.widget.ViewFlipper;
 
 import java.io.File;
 import java.text.SimpleDateFormat;
@@ -56,7 +60,7 @@ import java.util.concurrent.Executors;
 public class MainActivity extends Activity {
     // Nome do app centralizado: trocar aqui (e o label do manifesto) renomeia a loja.
     static final String APP_NAME = "DroidLivre";
-    static final String APP_VERSION = "0.7.1";
+    static final String APP_VERSION = "0.8.0";
     // Cores pre-definidas da logo DroidLivre (amostradas da arte):
     // petroleo #06373B, azul #008DFF, verde #23CB4E, vermelho #FF2E2C,
     // amarelo #FFD404. Petroleo manda; facets sao acentos pontuais.
@@ -191,6 +195,19 @@ public class MainActivity extends Activity {
     private List<AppEntry> novidadesCache = null;
     private ScrollView homeScroll = null;
     private long novidadesCacheVersion = -1;
+    // 0.8.0: pesquisa avancada, capturas, GitHub e animacoes
+    private EditText searchField;
+    private boolean searchPanelOpen = false;
+    private String filterSource = "";
+    private String filterCategory = "";
+    private boolean filterInstalled = false;
+    private String sortMode = "relevancia";
+    private List<String> currentSuggestions = new ArrayList<>();
+    private View screenshotOverlay = null;
+    private boolean githubScreenOpen = false;
+    private String githubQuery = "";
+    private List<GithubSource.RepoInfo> githubResults = new ArrayList<>();
+    private boolean animationsOn = true;
 
     private static final String[][] CATEGORIES = {
             {"System", "Sistema"},
@@ -315,6 +332,13 @@ public class MainActivity extends Activity {
     }
 
     private void initialize() {
+        try {
+            float scale = android.provider.Settings.Global.getFloat(
+                    getContentResolver(),
+                    android.provider.Settings.Global.ANIMATOR_DURATION_SCALE, 1f);
+            animationsOn = scale > 0f;
+        } catch (Exception ignored) { animationsOn = true; }
+        registerPredictiveBack();
         store = new Store(this);
         recommender = store.loadRecommender();
         icons = new IconLoader(this);
@@ -359,8 +383,27 @@ public class MainActivity extends Activity {
         super.onDestroy();
     }
 
-    @Override public void onBackPressed() {
-        if (detailEntry != null) {
+    /** Voltar preditivo (Android 13+): mesmo comportamento do voltar. */
+    private void registerPredictiveBack() {
+        if (Build.VERSION.SDK_INT < 33) return;
+        try {
+            getOnBackInvokedDispatcher().registerOnBackInvokedCallback(
+                    android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT,
+                    new android.window.OnBackInvokedCallback() {
+                        @Override public void onBackInvoked() { handleBack(); }
+                    });
+        } catch (Throwable ignored) { }
+    }
+
+    @Override public void onBackPressed() { handleBack(); }
+
+    private void handleBack() {
+        if (screenshotOverlay != null) {
+            closeScreenshotOverlay();
+        } else if (githubScreenOpen) {
+            githubScreenOpen = false;
+            refreshCurrent();
+        } else if (detailEntry != null) {
             detailEntry = null;
             refreshCurrent();
         } else if (listPageTitle != null) {
@@ -368,15 +411,81 @@ public class MainActivity extends Activity {
             listPageCategory = null;
             listPageSection = null;
             showTab(currentTab);
-        } else if (!query.isEmpty()) {
+        } else if (!query.isEmpty() || searchPanelOpen) {
             query = "";
+            searchPanelOpen = false;
+            if (searchField != null) {
+                searchField.clearFocus();
+                searchField.setText("");
+            }
             searchGen.incrementAndGet();
             if (pendingSearch != null) main.removeCallbacks(pendingSearch);
             showingSearch = false;
             showTab(currentTab);
         } else {
-            super.onBackPressed();
+            finish();
         }
+    }
+
+    // ---------------- animacoes (visual Android 16/17, custo baixo) ----------------
+    /** Entrada suave com fisica de mola: so alpha/translacao, curta. */
+    private void animateIn(View v, long delayMs) {
+        if (!animationsOn || v == null) return;
+        v.setAlpha(0f);
+        v.setTranslationY(dp(18));
+        v.animate().alpha(1f).translationY(0f)
+                .setDuration(320).setStartDelay(delayMs)
+                .setInterpolator(new OvershootInterpolator(0.7f)).start();
+    }
+
+    private void animateContentIn() {
+        if (!animationsOn || content == null || content.getChildCount() == 0) return;
+        View child = content.getChildAt(0);
+        child.setAlpha(0f);
+        child.setTranslationY(dp(14));
+        child.animate().alpha(1f).translationY(0f).setDuration(260)
+                .setInterpolator(new DecelerateInterpolator()).start();
+    }
+
+    /** Leve escala ao tocar (cartoes e chips), sem custo de layout. */
+    private void addPressEffect(final View v) {
+        if (!animationsOn) return;
+        v.setOnTouchListener(new View.OnTouchListener() {
+            @Override public boolean onTouch(View view, MotionEvent event) {
+                if (event.getAction() == MotionEvent.ACTION_DOWN) {
+                    view.animate().scaleX(0.97f).scaleY(0.97f)
+                            .setDuration(90).start();
+                } else if (event.getAction() == MotionEvent.ACTION_UP
+                        || event.getAction() == MotionEvent.ACTION_CANCEL) {
+                    view.animate().scaleX(1f).scaleY(1f)
+                            .setDuration(160)
+                            .setInterpolator(new OvershootInterpolator(1.2f)).start();
+                }
+                return false; // nao consome: clique continua funcionando
+            }
+        });
+    }
+
+    /** Esqueleto de carregamento com brilho (shimmer barato). */
+    private View skeletonCard(int heightDp) {
+        View v = new View(this);
+        GradientDrawable d = new GradientDrawable();
+        d.setCornerRadius(dp(14));
+        d.setColor(ACCENT_SOFT);
+        v.setBackground(d);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(heightDp));
+        lp.setMargins(dp(16), dp(6), dp(16), dp(6));
+        v.setLayoutParams(lp);
+        if (animationsOn) {
+            android.animation.ObjectAnimator pulse =
+                    android.animation.ObjectAnimator.ofFloat(v, "alpha", 0.45f, 1f);
+            pulse.setDuration(700);
+            pulse.setRepeatMode(android.animation.ValueAnimator.REVERSE);
+            pulse.setRepeatCount(6);
+            pulse.start();
+        }
+        return v;
     }
 
     // ---------------- estrutura ----------------
@@ -406,8 +515,9 @@ public class MainActivity extends Activity {
         titleRow.addView(titles);
         header.addView(titleRow);
 
-        EditText search = new EditText(this);
-        search.setHint("Buscar app ou pacote…");
+        final EditText search = new EditText(this);
+        searchField = search;
+        search.setHint("🔍  Buscar app, pacote ou autor…");
         if (!query.isEmpty()) {
             search.setText(query);
             search.setSelection(query.length());
@@ -420,7 +530,28 @@ public class MainActivity extends Activity {
         searchBg.setCornerRadius(dp(999));
         searchBg.setColor(SURFACE);
         search.setBackground(searchBg);
-        search.setPadding(dp(16), dp(10), dp(16), dp(10));
+        search.setPadding(dp(16), dp(11), dp(16), dp(11));
+        search.setElevation(dp(2));
+        search.setOnFocusChangeListener(new View.OnFocusChangeListener() {
+            @Override public void onFocusChange(View v, boolean hasFocus) {
+                // busca que "morfologiza" ao focar: cresce leve e ganha borda
+                if (animationsOn) {
+                    v.animate().scaleX(hasFocus ? 1.015f : 1f)
+                            .scaleY(hasFocus ? 1.04f : 1f)
+                            .setDuration(200)
+                            .setInterpolator(new OvershootInterpolator(0.8f)).start();
+                }
+                GradientDrawable bgd = new GradientDrawable();
+                bgd.setCornerRadius(dp(999));
+                bgd.setColor(SURFACE);
+                if (hasFocus) bgd.setStroke(dp(2), BLUE);
+                v.setBackground(bgd);
+                if (hasFocus && query.trim().isEmpty() && detailEntry == null
+                        && !githubScreenOpen) {
+                    showSearchPanel();
+                }
+            }
+        });
         LinearLayout.LayoutParams searchLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         searchLp.setMargins(0, dp(12), 0, 0);
@@ -442,9 +573,11 @@ public class MainActivity extends Activity {
                 searchGen.incrementAndGet(); // invalida busca em andamento
                 if (query.trim().isEmpty()) {
                     showingSearch = false;
-                    showHome();
+                    if (search.hasFocus()) showSearchPanel();
+                    else { searchPanelOpen = false; showHome(); }
                     return;
                 }
+                searchPanelOpen = false;
                 if (!showingSearch) showSearching();
                 final String wanted = query;
                 pendingSearch = new Runnable() {
@@ -513,6 +646,8 @@ public class MainActivity extends Activity {
         tabs.setBackgroundColor(SURFACE);
         tabs.setPadding(dp(6), dp(6), dp(6), dp(8));
         tabHome = tabButton("⌂\nInício", "home");
+        // navegacao com cantos arredondados e sombra leve (visual novo)
+        tabs.setElevation(dp(6));
         tabCategories = tabButton("▦\nCategorias", "categories");
         tabUpdates = tabButton("↻\nAtualizações", "updates");
         tabSettings = tabButton("⚙\nAjustes", "settings");
@@ -553,6 +688,11 @@ public class MainActivity extends Activity {
     }
 
     private void paintTab(Button b, boolean active, int facet) {
+        if (active && animationsOn) {
+            b.setScaleX(0.94f); b.setScaleY(0.94f);
+            b.animate().scaleX(1f).scaleY(1f).setDuration(220)
+                    .setInterpolator(new OvershootInterpolator(1.4f)).start();
+        }
         GradientDrawable bgd = new GradientDrawable();
         bgd.setCornerRadius(dp(12));
         bgd.setColor(active ? ACCENT_SOFT : Color.TRANSPARENT);
@@ -564,6 +704,7 @@ public class MainActivity extends Activity {
 
     private void showTab(String tab) {
         currentTab = tab;
+        githubScreenOpen = false;
         paintTabs();
         if ("home".equals(tab)) showHome();
         else if ("categories".equals(tab)) showCategories();
@@ -647,9 +788,11 @@ public class MainActivity extends Activity {
         page.setOrientation(LinearLayout.VERTICAL);
         page.setPadding(0, dp(6), 0, dp(16));
         scroll.addView(page);
-        final TextView loading = text("Carregando…", 14, MUTED, false);
-        loading.setGravity(Gravity.CENTER);
-        loading.setPadding(dp(24), dp(40), dp(24), dp(24));
+        final LinearLayout loading = new LinearLayout(this);
+        loading.setOrientation(LinearLayout.VERTICAL);
+        loading.addView(skeletonCard(150));
+        loading.addView(skeletonCard(64));
+        loading.addView(skeletonCard(180));
         page.addView(loading);
         content.removeAllViews();
         content.addView(scroll);
@@ -669,6 +812,32 @@ public class MainActivity extends Activity {
                         shelfData.add(forYou);
                     }
                 }
+                // destaque do dia: primeiro recomendado/recente com arte
+                AppEntry featured = null;
+                for (List<AppEntry> shelf : shelfData) {
+                    for (AppEntry e : shelf) {
+                        if (!e.featureGraphic.isEmpty() || !e.screenshots.isEmpty()) {
+                            featured = e; break;
+                        }
+                    }
+                    if (featured != null) break;
+                }
+                if (featured == null) {
+                    for (AppEntry e : catalog) {
+                        if (!e.featureGraphic.isEmpty()) { featured = e; break; }
+                    }
+                }
+                final AppEntry featuredApp = featured;
+                // prateleira propria do GitHub (0.8.0)
+                List<AppEntry> githubApps = new ArrayList<>();
+                for (AppEntry e : catalog) {
+                    if ("github".equals(e.source)) githubApps.add(e);
+                    if (githubApps.size() >= 10) break;
+                }
+                if (!githubApps.isEmpty()) {
+                    shelfMeta.add(new String[]{"Do GitHub", "github", null});
+                    shelfData.add(githubApps);
+                }
                 shelfMeta.add(new String[]{"Atualizados recentemente", "recent", null});
                 shelfData.add(topRecent(catalog, 10));
                 shelfMeta.add(new String[]{"Novidades", "new", null});
@@ -687,6 +856,8 @@ public class MainActivity extends Activity {
                                 || !query.trim().isEmpty()
                                 || !"home".equals(currentTab)) return;
                         page.removeView(loading);
+                        if (featuredApp != null) page.addView(heroCard(featuredApp));
+                        page.addView(categoryChips());
                         addShelvesChunked(page, scroll, shelfMeta, shelfData, 0, gen, key);
                     }
                 });
@@ -703,8 +874,12 @@ public class MainActivity extends Activity {
         int end = Math.min(index + 2, meta.size());
         for (int i = index; i < end; i++) {
             String[] m = meta.get(i);
+            int before = page.getChildCount();
             if (m[2] != null) addShelfCategory(page, m[0], m[2], data.get(i));
             else addShelf(page, m[0], m[1], data.get(i));
+            for (int c = before; c < page.getChildCount(); c++) {
+                animateIn(page.getChildAt(c), (i - index) * 70L);
+            }
         }
         if (end < meta.size()) {
             main.postDelayed(new Runnable() {
@@ -748,6 +923,116 @@ public class MainActivity extends Activity {
             }
         }
         return out;
+    }
+
+
+    /** Destaque do dia: arte do app com nome por cima, toque abre a pagina. */
+    private View heroCard(final AppEntry e) {
+        FrameLayout hero = new FrameLayout(this);
+        GradientDrawable bgd = new GradientDrawable();
+        bgd.setCornerRadius(dp(20));
+        bgd.setColor(ACCENT_DARK);
+        hero.setBackground(bgd);
+        hero.setClipToOutline(true);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(190));
+        lp.setMargins(dp(16), dp(10), dp(16), dp(4));
+        hero.setLayoutParams(lp);
+        ImageView art = new ImageView(this);
+        art.setScaleType(ImageView.ScaleType.CENTER_CROP);
+        art.setLayoutParams(new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        String artUrl = !e.featureGraphic.isEmpty() ? e.featureGraphic
+                : (!e.screenshots.isEmpty() ? e.screenshots.get(0) : "");
+        if (!artUrl.isEmpty()) icons.loadUrl(artUrl, art, 900);
+        hero.addView(art);
+        // veu petroleo para o texto ler sobre qualquer arte
+        View veil = new View(this);
+        veil.setBackgroundColor(0xB306373B);
+        veil.setLayoutParams(new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        hero.addView(veil);
+        LinearLayout texts = new LinearLayout(this);
+        texts.setOrientation(LinearLayout.VERTICAL);
+        texts.setGravity(Gravity.BOTTOM);
+        texts.setPadding(dp(18), dp(14), dp(18), dp(16));
+        texts.setLayoutParams(new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        TextView tag = text("DESTAQUE PARA VOCÊ", 11, YELLOW, true);
+        texts.addView(tag);
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(0, dp(6), 0, 0);
+        ImageView icon = new ImageView(this);
+        icon.setLayoutParams(new LinearLayout.LayoutParams(dp(52), dp(52)));
+        icon.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        icons.load(e, icon, true);
+        row.addView(icon);
+        LinearLayout names = new LinearLayout(this);
+        names.setOrientation(LinearLayout.VERTICAL);
+        names.setPadding(dp(12), 0, 0, 0);
+        names.addView(text(e.displayName(), 20, Color.WHITE, true));
+        TextView sum = text(e.summary.isEmpty() ? e.packageName : e.summary,
+                13, 0xFFD7E8EA, false);
+        sum.setMaxLines(2);
+        names.addView(sum);
+        row.addView(names);
+        texts.addView(row);
+        hero.addView(texts);
+        hero.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { showDetail(e); }
+        });
+        addPressEffect(hero);
+        animateIn(hero, 0);
+        return hero;
+    }
+
+    /** Chips de categorias no Inicio. */
+    private View categoryChips() {
+        HorizontalScrollView hsv = new HorizontalScrollView(this);
+        hsv.setHorizontalScrollBarEnabled(false);
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setPadding(dp(12), dp(10), dp(12), dp(2));
+        int i = 0;
+        for (final String[] cat : CATEGORIES) {
+            Button chip = chipButton(cat[1], FACETS_DARK[i++ % FACETS.length]);
+            chip.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    listPageTitle = cat[1];
+                    listPageCategory = cat[0];
+                    listPageSection = null;
+                    recommender.recordCategory(cat[0]);
+                    saveRecommenderAsync();
+                    showListPage();
+                }
+            });
+            row.addView(chip);
+        }
+        hsv.addView(row);
+        animateIn(hsv, 60);
+        return hsv;
+    }
+
+    private Button chipButton(String label, int textColor) {
+        Button chip = new Button(this);
+        chip.setText(label);
+        chip.setAllCaps(false);
+        chip.setTextSize(13);
+        chip.setTextColor(textColor);
+        chip.setTypeface(Typeface.DEFAULT_BOLD);
+        GradientDrawable d = new GradientDrawable();
+        d.setCornerRadius(dp(999));
+        d.setColor(SURFACE);
+        d.setStroke(dp(1), BORDER);
+        chip.setBackground(d);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, dp(40));
+        lp.setMargins(dp(4), 0, dp(4), 0);
+        chip.setLayoutParams(lp);
+        addPressEffect(chip);
+        return chip;
     }
 
     private void addShelf(LinearLayout page, final String title, final String section,
@@ -859,10 +1144,225 @@ public class MainActivity extends Activity {
             badge.setLayoutParams(blp);
             card.addView(badge);
         }
+        if ("github".equals(e.source)) {
+            TextView gh = text("GitHub", 10, Color.WHITE, true);
+            gh.setPadding(dp(7), dp(3), dp(7), dp(3));
+            GradientDrawable gb = new GradientDrawable();
+            gb.setCornerRadius(dp(999));
+            gb.setColor(0xFF24292F);
+            gh.setBackground(gb);
+            LinearLayout.LayoutParams glp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            glp.setMargins(0, dp(6), 0, 0);
+            gh.setLayoutParams(glp);
+            card.addView(gh);
+        }
         card.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) { showDetail(e); }
         });
+        addPressEffect(card);
         return card;
+    }
+
+
+    /** Painel ao focar a busca: recentes, sugestoes e busca no GitHub. */
+    private void showSearchPanel() {
+        if (store == null) return;
+        searchPanelOpen = true;
+        showingSearch = false;
+        ScrollView scroll = new ScrollView(this);
+        LinearLayout page = new LinearLayout(this);
+        page.setOrientation(LinearLayout.VERTICAL);
+        page.setPadding(dp(16), dp(10), dp(16), dp(16));
+        scroll.addView(page);
+
+        List<String> recents = store.recentSearches();
+        if (!recents.isEmpty()) {
+            LinearLayout head = new LinearLayout(this);
+            head.setOrientation(LinearLayout.HORIZONTAL);
+            head.setGravity(Gravity.CENTER_VERTICAL);
+            TextView t = text("Buscas recentes", 16, TEXT, true);
+            t.setLayoutParams(new LinearLayout.LayoutParams(0,
+                    ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+            head.addView(t);
+            Button clear = new Button(this);
+            clear.setText("Apagar");
+            clear.setAllCaps(false);
+            clear.setTextSize(13);
+            clear.setTextColor(RED_DARK);
+            clear.setBackgroundColor(Color.TRANSPARENT);
+            clear.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    store.clearRecentSearches();
+                    showSearchPanel();
+                }
+            });
+            head.addView(clear);
+            page.addView(head);
+            for (final String recent : recents) {
+                Button row = chipButton("↺  " + recent, TEXT);
+                LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT, dp(42));
+                lp.setMargins(0, dp(4), 0, dp(4));
+                row.setLayoutParams(lp);
+                row.setOnClickListener(new View.OnClickListener() {
+                    @Override public void onClick(View v) { setQuery(recent); }
+                });
+                page.addView(row);
+            }
+        }
+
+        page.addView(sectionTitle("Explorar"));
+        String[] ideas = {"termux", "musica", "video", "mensagens", "senhas",
+                "arquivos", "navegador", "jogos"};
+        HorizontalScrollView hsv = new HorizontalScrollView(this);
+        hsv.setHorizontalScrollBarEnabled(false);
+        LinearLayout chips = new LinearLayout(this);
+        chips.setOrientation(LinearLayout.HORIZONTAL);
+        int ci = 0;
+        for (final String idea : ideas) {
+            Button chip = chipButton(idea, FACETS_DARK[ci++ % FACETS.length]);
+            chip.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) { setQuery(idea); }
+            });
+            chips.addView(chip);
+        }
+        hsv.addView(chips);
+        page.addView(hsv);
+
+        page.addView(sectionTitle("Não achou na loja?"));
+        page.addView(text("Busque o repositório direto no GitHub e adicione "
+                + "o app à loja pelo APK da release oficial.", 13, MUTED, false));
+        Button gh = primaryButton("Buscar repositório no GitHub");
+        gh.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { showGithubSearch(""); }
+        });
+        page.addView(gh);
+
+        content.removeAllViews();
+        content.addView(scroll);
+        animateContentIn();
+    }
+
+    private void setQuery(String value) {
+        if (searchField != null) {
+            searchField.setText(value);
+            searchField.setSelection(value.length());
+        } else {
+            query = value;
+            runSearch(value);
+        }
+    }
+
+    /** Linha de filtros/ordenacao acima dos resultados. */
+    private View filterBar() {
+        HorizontalScrollView hsv = new HorizontalScrollView(this);
+        hsv.setHorizontalScrollBarEnabled(false);
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setPadding(dp(12), dp(4), dp(12), dp(4));
+        row.addView(filterChip("Tudo", filterSource.isEmpty() && !filterInstalled
+                && filterCategory.isEmpty(), new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                filterSource = ""; filterCategory = ""; filterInstalled = false;
+                runSearch(query);
+            }
+        }));
+        row.addView(filterChip("F-Droid", "fdroid".equals(filterSource),
+                new View.OnClickListener() {
+                    @Override public void onClick(View v) {
+                        filterSource = "fdroid".equals(filterSource) ? "" : "fdroid";
+                        runSearch(query);
+                    }
+                }));
+        row.addView(filterChip("GitHub", "github".equals(filterSource),
+                new View.OnClickListener() {
+                    @Override public void onClick(View v) {
+                        filterSource = "github".equals(filterSource) ? "" : "github";
+                        runSearch(query);
+                    }
+                }));
+        row.addView(filterChip("Instalados", filterInstalled,
+                new View.OnClickListener() {
+                    @Override public void onClick(View v) {
+                        filterInstalled = !filterInstalled;
+                        runSearch(query);
+                    }
+                }));
+        final String catLabel = filterCategory.isEmpty() ? "Categoria ▾"
+                : categoryLabel(filterCategory) + " ▾";
+        row.addView(filterChip(catLabel, !filterCategory.isEmpty(),
+                new View.OnClickListener() {
+                    @Override public void onClick(View v) { showCategoryFilterDialog(); }
+                }));
+        row.addView(filterChip("Ordenar: " + sortLabel(sortMode) + " ▾",
+                !"relevancia".equals(sortMode), new View.OnClickListener() {
+                    @Override public void onClick(View v) { showSortDialog(); }
+                }));
+        hsv.addView(row);
+        return hsv;
+    }
+
+    private Button filterChip(String label, boolean active, View.OnClickListener click) {
+        Button chip = new Button(this);
+        chip.setText(label);
+        chip.setAllCaps(false);
+        chip.setTextSize(13);
+        chip.setTextColor(active ? Color.WHITE : SECONDARY_TEXT);
+        chip.setTypeface(Typeface.DEFAULT_BOLD);
+        GradientDrawable d = new GradientDrawable();
+        d.setCornerRadius(dp(999));
+        d.setColor(active ? ACCENT : SECONDARY_BG);
+        d.setStroke(dp(2), active ? ACCENT : SECONDARY_BORDER);
+        chip.setBackground(d);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, dp(40));
+        lp.setMargins(dp(4), 0, dp(4), 0);
+        chip.setLayoutParams(lp);
+        chip.setOnClickListener(click);
+        addPressEffect(chip);
+        return chip;
+    }
+
+    private String categoryLabel(String category) {
+        for (String[] c : CATEGORIES) if (c[0].equals(category)) return c[1];
+        return category;
+    }
+
+    private String sortLabel(String sort) {
+        if ("recentes".equals(sort)) return "mais recentes";
+        if ("nome".equals(sort)) return "nome";
+        if ("tamanho".equals(sort)) return "menor tamanho";
+        return "relevância";
+    }
+
+    private void showCategoryFilterDialog() {
+        final String[] labels = new String[CATEGORIES.length + 1];
+        final String[] values = new String[CATEGORIES.length + 1];
+        labels[0] = "Todas as categorias"; values[0] = "";
+        for (int i = 0; i < CATEGORIES.length; i++) {
+            labels[i + 1] = CATEGORIES[i][1];
+            values[i + 1] = CATEGORIES[i][0];
+        }
+        dialog().setTitle("Filtrar por categoria")
+                .setItems(labels, new DialogInterface.OnClickListener() {
+                    @Override public void onClick(DialogInterface d, int which) {
+                        filterCategory = values[which];
+                        runSearch(query);
+                    }
+                }).show();
+    }
+
+    private void showSortDialog() {
+        final String[] labels = {"Relevância", "Mais recentes", "Nome", "Menor tamanho"};
+        final String[] values = {"relevancia", "recentes", "nome", "tamanho"};
+        dialog().setTitle("Ordenar resultados")
+                .setItems(labels, new DialogInterface.OnClickListener() {
+                    @Override public void onClick(DialogInterface d, int which) {
+                        sortMode = values[which];
+                        runSearch(query);
+                    }
+                }).show();
     }
 
     // ---------------- busca / lista completa ----------------
@@ -884,6 +1384,12 @@ public class MainActivity extends Activity {
         final int gen = searchGen.incrementAndGet();
         final List<AppEntry> catalog = store.apps;
         final Recommender rec = store.recommendationsEnabled() ? recommender : null;
+        final SearchEngine.Options options = new SearchEngine.Options();
+        options.source = filterSource;
+        options.category = filterCategory;
+        options.installedOnly = filterInstalled;
+        options.installed = installedVersions.keySet();
+        options.sort = sortMode;
         searchExec.execute(new Runnable() {
             @Override public void run() {
                 final SearchEngine.Result result = SearchEngine.search(
@@ -892,7 +1398,9 @@ public class MainActivity extends Activity {
                             @Override public boolean cancelled() {
                                 return gen != searchGen.get();
                             }
-                        });
+                        }, options);
+                final List<String> suggestions =
+                        SearchEngine.suggest(catalog, wanted, 6);
                 if (result.cancelled) return;
                 main.post(new Runnable() {
                     @Override public void run() {
@@ -900,6 +1408,7 @@ public class MainActivity extends Activity {
                                 || !"home".equals(currentTab)
                                 || !wanted.equals(query)) return;
                         showingSearch = true;
+                        currentSuggestions = suggestions;
                         filtered = result.apps;
                         displayedCount = Math.min(PAGE_SIZE, filtered.size());
                         showAppList(result.total + " resultado(s) para “"
@@ -907,6 +1416,9 @@ public class MainActivity extends Activity {
                         // aprende com a busca uma vez por termo, sem gravar
                         // na thread principal
                         String term = wanted.trim();
+                        if (term.length() >= 2 && result.total > 0) {
+                            store.recordRecentSearch(term);
+                        }
                         if (term.length() >= 3 && store.recommendationsEnabled()
                                 && !term.equalsIgnoreCase(lastRecordedQuery)) {
                             lastRecordedQuery = term;
@@ -955,6 +1467,10 @@ public class MainActivity extends Activity {
                 } else if ("foryou".equals(section)) {
                     out = recommender.recommend(catalog, installed,
                             System.currentTimeMillis(), 100);
+                } else if ("github".equals(section)) {
+                    for (AppEntry e : catalog) {
+                        if ("github".equals(e.source)) out.add(e);
+                    }
                 } else if ("new".equals(section)) {
                     out = topNew(catalog, Math.min(300, catalog.size()));
                 } else {
@@ -998,18 +1514,57 @@ public class MainActivity extends Activity {
             page.addView(row);
         }
         listHeader = text(header, 13, MUTED, false);
-        listHeader.setPadding(dp(16), dp(6), dp(16), dp(6));
+        listHeader.setPadding(dp(16), dp(6), dp(16), dp(2));
         page.addView(listHeader);
+        if (showingSearch && !query.trim().isEmpty()) {
+            page.addView(filterBar());
+            if (!currentSuggestions.isEmpty()) {
+                HorizontalScrollView hsv = new HorizontalScrollView(this);
+                hsv.setHorizontalScrollBarEnabled(false);
+                LinearLayout chips = new LinearLayout(this);
+                chips.setOrientation(LinearLayout.HORIZONTAL);
+                chips.setPadding(dp(12), dp(2), dp(12), dp(4));
+                chips.addView(text("Sugestões: ", 12, MUTED, false));
+                for (final String suggestion : currentSuggestions) {
+                    if (suggestion.equalsIgnoreCase(query.trim())) continue;
+                    Button chip = chipButton(suggestion, BLUE_DARK);
+                    chip.setOnClickListener(new View.OnClickListener() {
+                        @Override public void onClick(View v) { setQuery(suggestion); }
+                    });
+                    chips.addView(chip);
+                }
+                hsv.addView(chips);
+                page.addView(hsv);
+            }
+        }
         if (filtered.isEmpty()) {
-            TextView empty = text(store.apps.isEmpty() && syncing
-                    ? "Baixando o catálogo aos poucos… os apps vão aparecendo aqui."
-                    : showingSearch && !query.trim().isEmpty()
-                            && header.startsWith("Buscando")
-                            ? "Procurando no catálogo…"
-                            : "Nenhum app encontrado.", 14, MUTED, false);
-            empty.setGravity(Gravity.CENTER);
-            empty.setPadding(dp(24), dp(40), dp(24), dp(24));
-            page.addView(empty);
+            boolean searching = showingSearch && !query.trim().isEmpty()
+                    && header.startsWith("Buscando");
+            if (searching) {
+                page.addView(skeletonCard(72));
+                page.addView(skeletonCard(72));
+                page.addView(skeletonCard(72));
+            } else {
+                TextView empty = text(store.apps.isEmpty() && syncing
+                        ? "Baixando o catálogo aos poucos… os apps vão aparecendo aqui."
+                        : "Nenhum app encontrado para “" + query.trim() + "”.\n"
+                                + "Confira a escrita, tire os filtros ou busque "
+                                + "o repositório direto no GitHub.", 14, MUTED, false);
+                empty.setGravity(Gravity.CENTER);
+                empty.setPadding(dp(24), dp(36), dp(24), dp(10));
+                page.addView(empty);
+                if (showingSearch && !query.trim().isEmpty()) {
+                    Button gh = primaryButton("Buscar “" + query.trim() + "” no GitHub");
+                    LinearLayout.LayoutParams glp = new LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT, dp(52));
+                    glp.setMargins(dp(24), dp(6), dp(24), dp(6));
+                    gh.setLayoutParams(glp);
+                    gh.setOnClickListener(new View.OnClickListener() {
+                        @Override public void onClick(View v) { showGithubSearch(query.trim()); }
+                    });
+                    page.addView(gh);
+                }
+            }
         }
         listView = new ListView(this);
         listView.setDivider(null);
@@ -1385,6 +1940,11 @@ public class MainActivity extends Activity {
             row.addView(remove);
             page.addView(row);
         }
+        Button searchGithub = primaryButton("Buscar repositório no GitHub");
+        searchGithub.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { showGithubSearch(""); }
+        });
+        page.addView(searchGithub);
         Button addGithub = secondaryButton("Adicionar repositório do GitHub");
         addGithub.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) { showAddGithubDialog(); }
@@ -1667,6 +2227,284 @@ public class MainActivity extends Activity {
                 .show();
     }
 
+
+    // ---------------- busca de repositorios no GitHub (0.8.0) ----------------
+    private void showGithubSearch(String initialQuery) {
+        githubScreenOpen = true;
+        searchPanelOpen = false;
+        detailEntry = null;
+        ScrollView scroll = new ScrollView(this);
+        LinearLayout page = new LinearLayout(this);
+        page.setOrientation(LinearLayout.VERTICAL);
+        page.setPadding(dp(16), dp(10), dp(16), dp(18));
+        scroll.addView(page);
+
+        Button back = secondaryButton("‹ Voltar");
+        back.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                githubScreenOpen = false;
+                refreshCurrent();
+            }
+        });
+        page.addView(back);
+        page.addView(text("Repositórios no GitHub", 20, TEXT, true));
+        page.addView(text("Ache o projeto, confira as estrelas e adicione à "
+                + "loja. Só entra quem publica APK na release oficial.",
+                13, MUTED, false));
+
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(0, dp(10), 0, dp(6));
+        final EditText input = new EditText(this);
+        input.setHint("Nome do projeto, ex.: localsend");
+        input.setSingleLine(true);
+        input.setTextColor(TEXT);
+        input.setHintTextColor(MUTED);
+        GradientDrawable inputBg = new GradientDrawable();
+        inputBg.setCornerRadius(dp(999));
+        inputBg.setColor(SURFACE);
+        inputBg.setStroke(dp(1), BORDER);
+        input.setBackground(inputBg);
+        input.setPadding(dp(16), dp(11), dp(16), dp(11));
+        input.setLayoutParams(new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        if (!initialQuery.isEmpty()) {
+            input.setText(initialQuery);
+            input.setSelection(initialQuery.length());
+        } else if (!githubQuery.isEmpty()) {
+            input.setText(githubQuery);
+        }
+        row.addView(input);
+        Button go = primaryButton("Buscar");
+        LinearLayout.LayoutParams goLp = new LinearLayout.LayoutParams(dp(104), dp(50));
+        goLp.setMargins(dp(8), 0, 0, 0);
+        go.setLayoutParams(goLp);
+        row.addView(go);
+        page.addView(row);
+
+        final LinearLayout results = new LinearLayout(this);
+        results.setOrientation(LinearLayout.VERTICAL);
+        page.addView(results);
+
+        go.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                runGithubSearch(input.getText().toString(), results);
+            }
+        });
+        input.setOnEditorActionListener(new TextView.OnEditorActionListener() {
+            @Override public boolean onEditorAction(TextView v, int actionId,
+                                                    android.view.KeyEvent event) {
+                runGithubSearch(input.getText().toString(), results);
+                return true;
+            }
+        });
+
+        if (!initialQuery.isEmpty()) {
+            runGithubSearch(initialQuery, results);
+        } else if (!githubResults.isEmpty()) {
+            renderGithubResults(results, githubResults);
+        } else {
+            TextView hint = text("Exemplos: seal, mihon, localsend, "
+                    + "obtainium, heliboard…", 13, MUTED, false);
+            hint.setPadding(0, dp(14), 0, 0);
+            results.addView(hint);
+        }
+
+        content.removeAllViews();
+        content.addView(scroll);
+        animateContentIn();
+    }
+
+    private void runGithubSearch(final String rawQuery, final LinearLayout results) {
+        final String q = rawQuery == null ? "" : rawQuery.trim();
+        if (q.length() < 2) { toast("Digite pelo menos 2 letras"); return; }
+        githubQuery = q;
+        results.removeAllViews();
+        results.addView(skeletonCard(84));
+        results.addView(skeletonCard(84));
+        results.addView(skeletonCard(84));
+        bg.execute(new Runnable() {
+            @Override public void run() {
+                List<GithubSource.RepoInfo> found = store.cachedGithubSearch(q);
+                String error = null;
+                if (found == null) {
+                    try {
+                        found = GithubSource.searchRepos(q);
+                        store.cacheGithubSearch(q, found);
+                    } catch (Exception e) {
+                        error = e.getMessage();
+                    }
+                }
+                final List<GithubSource.RepoInfo> result = found;
+                final String failure = error;
+                main.post(new Runnable() {
+                    @Override public void run() {
+                        if (!githubScreenOpen) return;
+                        results.removeAllViews();
+                        if (failure != null) {
+                            TextView err = text("Não deu para buscar agora: "
+                                    + failure, 14, WARN, false);
+                            err.setPadding(0, dp(16), 0, 0);
+                            results.addView(err);
+                            return;
+                        }
+                        githubResults = result;
+                        renderGithubResults(results, result);
+                    }
+                });
+            }
+        });
+    }
+
+    private void renderGithubResults(LinearLayout results,
+                                     List<GithubSource.RepoInfo> repos) {
+        results.removeAllViews();
+        if (repos == null || repos.isEmpty()) {
+            TextView empty = text("Nenhum repositório encontrado. "
+                    + "Tente outro nome.", 14, MUTED, false);
+            empty.setPadding(0, dp(16), 0, 0);
+            results.addView(empty);
+            return;
+        }
+        int index = 0;
+        for (final GithubSource.RepoInfo info : repos) {
+            LinearLayout card = new LinearLayout(this);
+            card.setOrientation(LinearLayout.VERTICAL);
+            card.setPadding(dp(14), dp(12), dp(14), dp(12));
+            GradientDrawable bgd = new GradientDrawable();
+            bgd.setCornerRadius(dp(16));
+            bgd.setColor(SURFACE);
+            bgd.setStroke(1, BORDER);
+            card.setBackground(bgd);
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            lp.setMargins(0, dp(5), 0, dp(5));
+            card.setLayoutParams(lp);
+
+            LinearLayout top = new LinearLayout(this);
+            top.setOrientation(LinearLayout.HORIZONTAL);
+            top.setGravity(Gravity.CENTER_VERTICAL);
+            ImageView avatar = new ImageView(this);
+            avatar.setLayoutParams(new LinearLayout.LayoutParams(dp(44), dp(44)));
+            avatar.setScaleType(ImageView.ScaleType.FIT_CENTER);
+            if (!info.avatarUrl.isEmpty()) icons.loadUrl(info.avatarUrl, avatar, 128);
+            top.addView(avatar);
+            LinearLayout names = new LinearLayout(this);
+            names.setOrientation(LinearLayout.VERTICAL);
+            names.setPadding(dp(12), 0, 0, 0);
+            names.setLayoutParams(new LinearLayout.LayoutParams(0,
+                    ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+            names.addView(text(info.repo, 15, TEXT, true));
+            String meta = "★ " + formatStars(info.stars);
+            if (!info.language.isEmpty()) meta += " • " + info.language;
+            if (!info.license.isEmpty()) meta += " • " + info.license;
+            names.addView(text(meta, 12, BLUE_DARK, true));
+            top.addView(names);
+            card.addView(top);
+            if (!info.description.isEmpty()) {
+                TextView desc = text(info.description, 13, MUTED, false);
+                desc.setMaxLines(3);
+                desc.setPadding(0, dp(8), 0, 0);
+                card.addView(desc);
+            }
+            LinearLayout actions = new LinearLayout(this);
+            actions.setOrientation(LinearLayout.HORIZONTAL);
+            actions.setPadding(0, dp(8), 0, 0);
+            Button add = primaryButton("Adicionar à loja");
+            LinearLayout.LayoutParams addLp = new LinearLayout.LayoutParams(0, dp(46), 1f);
+            add.setLayoutParams(addLp);
+            add.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) { addGithubRepoFlow(info, (Button) v); }
+            });
+            actions.addView(add);
+            Button open = secondaryButton("Ver no GitHub");
+            LinearLayout.LayoutParams openLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, dp(46));
+            openLp.setMargins(dp(8), 0, 0, 0);
+            open.setLayoutParams(openLp);
+            open.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    openUrl("https://github.com/" + info.repo);
+                }
+            });
+            actions.addView(open);
+            card.addView(actions);
+            results.addView(card);
+            animateIn(card, Math.min(index, 6) * 60L);
+            index++;
+        }
+    }
+
+    private String formatStars(long stars) {
+        if (stars < 0) return "?";
+        if (stars >= 1000) {
+            return String.format(Locale.US, "%.1f mil", stars / 1000.0)
+                    .replace(".0 ", " ");
+        }
+        return String.valueOf(stars);
+    }
+
+    private void openUrl(String url) {
+        try {
+            startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url)));
+        } catch (Exception e) {
+            toast("Não foi possível abrir o navegador");
+        }
+    }
+
+    /** Valida APK na release antes de adicionar; aviso claro se nao houver. */
+    private void addGithubRepoFlow(final GithubSource.RepoInfo info, final Button button) {
+        button.setEnabled(false);
+        button.setText("Conferindo release…");
+        bg.execute(new Runnable() {
+            @Override public void run() {
+                String error = null;
+                AppEntry app = null;
+                try {
+                    app = GithubSource.checkRepoHasApk(info);
+                } catch (Exception e) {
+                    error = e.getMessage();
+                }
+                final AppEntry found = app;
+                final String failure = error;
+                main.post(new Runnable() {
+                    @Override public void run() {
+                        button.setEnabled(true);
+                        if (failure != null) {
+                            button.setText("Adicionar à loja");
+                            dialog().setTitle("Não deu para conferir")
+                                    .setMessage(failure)
+                                    .setPositiveButton("Entendi", null).show();
+                            return;
+                        }
+                        if (found == null) {
+                            button.setText("Sem APK na release");
+                            dialog().setTitle("Sem APK para instalar")
+                                    .setMessage("O repositório " + info.repo
+                                            + " não publica APK na release mais "
+                                            + "recente, então não dá para instalar "
+                                            + "pela loja. Ele continua disponível "
+                                            + "no GitHub pelo botão ao lado.")
+                                    .setPositiveButton("Entendi", null).show();
+                            return;
+                        }
+                        try {
+                            store.addCustomGithubRepo(info.repo);
+                            store.setGithubEnabled(true);
+                            button.setText("Adicionado ✓");
+                            toast(found.displayName() + " entrou na loja. Sincronizando…");
+                            syncNow();
+                        } catch (IllegalArgumentException ex) {
+                            button.setText("Já está na loja ✓");
+                            toast(ex.getMessage());
+                        }
+                    }
+                });
+            }
+        });
+    }
+
     // ---------------- detalhe ----------------
     private void showDetail(final AppEntry e) {
         detailEntry = e;
@@ -1785,6 +2623,22 @@ public class MainActivity extends Activity {
             page.addView(src);
         }
 
+        // capturas de tela (0.8.0): carrossel preguiçoso, toque amplia.
+        // Para GitHub, as imagens do README entram depois, sem travar.
+        final LinearLayout shotsSection = new LinearLayout(this);
+        shotsSection.setOrientation(LinearLayout.VERTICAL);
+        page.addView(shotsSection);
+        if (!e.screenshots.isEmpty()) {
+            renderScreenshots(shotsSection, e, e.screenshots);
+        }
+        final LinearLayout githubSection = new LinearLayout(this);
+        githubSection.setOrientation(LinearLayout.VERTICAL);
+        page.addView(githubSection);
+        if ("github".equals(e.source) && !e.githubRepo.isEmpty()) {
+            renderGithubRepoCard(githubSection, e, null);
+            loadGithubDetail(e, shotsSection, githubSection);
+        }
+
         // informacoes
         page.addView(sectionTitle("Informações"));
         LinearLayout info = new LinearLayout(this);
@@ -1808,6 +2662,12 @@ public class MainActivity extends Activity {
 
         content.removeAllViews();
         content.addView(scroll);
+        animateContentIn();
+        if (animationsOn) {
+            icon.setScaleX(0.7f); icon.setScaleY(0.7f);
+            icon.animate().scaleX(1f).scaleY(1f).setDuration(340)
+                    .setInterpolator(new OvershootInterpolator(1.1f)).start();
+        }
 
         // Texto longo (notas/descricao/permissoes) e formatado em segundo
         // plano e entra logo depois: abrir a pagina e imediato (0.7.1).
@@ -1843,6 +2703,257 @@ public class MainActivity extends Activity {
                             detailPage.addView(sectionTitle(
                                     "Permissões (" + e.permissions.size() + ")"));
                             detailPage.addView(text(permissions, 12, MUTED, false));
+                        }
+                    }
+                });
+            }
+        });
+    }
+
+
+    private void renderScreenshots(LinearLayout section, final AppEntry e,
+                                   final List<String> shots) {
+        section.removeAllViews();
+        if (shots == null || shots.isEmpty()) return;
+        section.addView(sectionTitle("Capturas de tela"));
+        HorizontalScrollView hsv = new HorizontalScrollView(this);
+        hsv.setHorizontalScrollBarEnabled(false);
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        int index = 0;
+        for (String url : shots) {
+            final int shotIndex = index++;
+            ImageView img = new ImageView(this);
+            img.setScaleType(ImageView.ScaleType.CENTER_CROP);
+            GradientDrawable bgd = new GradientDrawable();
+            bgd.setCornerRadius(dp(16));
+            bgd.setColor(ACCENT_SOFT);
+            bgd.setStroke(1, BORDER);
+            img.setBackground(bgd);
+            img.setClipToOutline(true);
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(148), dp(264));
+            lp.setMargins(0, 0, dp(10), 0);
+            img.setLayoutParams(lp);
+            icons.loadUrl(url, img, 480);
+            img.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    showScreenshotFullscreen(e, shots, shotIndex);
+                }
+            });
+            addPressEffect(img);
+            row.addView(img);
+            animateIn(img, Math.min(shotIndex, 5) * 60L);
+        }
+        hsv.addView(row);
+        section.addView(hsv);
+        TextView hint = text("Toque numa captura para ampliar", 11, MUTED, false);
+        hint.setPadding(0, dp(6), 0, 0);
+        section.addView(hint);
+    }
+
+    /** Captura em tela cheia: deslizar/botoes trocam, fechar e facil. */
+    private void showScreenshotFullscreen(final AppEntry e, final List<String> shots,
+                                          final int startIndex) {
+        final int[] index = {startIndex};
+        FrameLayout overlay = new FrameLayout(this);
+        overlay.setBackgroundColor(0xF2060F12);
+        overlay.setLayoutParams(new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        final ImageView img = new ImageView(this);
+        img.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        img.setLayoutParams(new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        overlay.addView(img);
+
+        LinearLayout bar = new LinearLayout(this);
+        bar.setOrientation(LinearLayout.HORIZONTAL);
+        bar.setGravity(Gravity.CENTER_VERTICAL);
+        bar.setPadding(dp(12), dp(12), dp(12), dp(12));
+        FrameLayout.LayoutParams barLp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        barLp.gravity = Gravity.TOP;
+        bar.setLayoutParams(barLp);
+        final TextView counter = text("", 14, Color.WHITE, true);
+        counter.setLayoutParams(new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        bar.addView(counter);
+        Button close = new Button(this);
+        close.setText("✕ Fechar");
+        close.setAllCaps(false);
+        close.setTextColor(Color.WHITE);
+        close.setBackgroundColor(Color.TRANSPARENT);
+        close.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { closeScreenshotOverlay(); }
+        });
+        bar.addView(close);
+        overlay.addView(bar);
+
+        final Runnable showCurrent = new Runnable() {
+            @Override public void run() {
+                counter.setText(e.displayName() + "  •  " + (index[0] + 1)
+                        + " de " + shots.size());
+                icons.loadUrl(shots.get(index[0]), img, 1080);
+                if (animationsOn) {
+                    img.setAlpha(0.4f);
+                    img.animate().alpha(1f).setDuration(200).start();
+                }
+            }
+        };
+        Button prev = navArrow("‹", Gravity.LEFT | Gravity.CENTER_VERTICAL);
+        prev.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                index[0] = (index[0] - 1 + shots.size()) % shots.size();
+                showCurrent.run();
+            }
+        });
+        overlay.addView(prev);
+        Button next = navArrow("›", Gravity.RIGHT | Gravity.CENTER_VERTICAL);
+        next.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                index[0] = (index[0] + 1) % shots.size();
+                showCurrent.run();
+            }
+        });
+        overlay.addView(next);
+        // deslizar troca de captura
+        final float[] downX = {0};
+        img.setOnTouchListener(new View.OnTouchListener() {
+            @Override public boolean onTouch(View v, MotionEvent event) {
+                if (event.getAction() == MotionEvent.ACTION_DOWN) {
+                    downX[0] = event.getX();
+                    return true;
+                }
+                if (event.getAction() == MotionEvent.ACTION_UP) {
+                    float dx = event.getX() - downX[0];
+                    if (Math.abs(dx) > dp(48)) {
+                        index[0] = dx < 0
+                                ? (index[0] + 1) % shots.size()
+                                : (index[0] - 1 + shots.size()) % shots.size();
+                        showCurrent.run();
+                    }
+                    return true;
+                }
+                return false;
+            }
+        });
+        screenshotOverlay = overlay;
+        content.addView(overlay);
+        showCurrent.run();
+        animateIn(overlay, 0);
+    }
+
+    private Button navArrow(String label, int gravity) {
+        Button b = new Button(this);
+        b.setText(label);
+        b.setTextSize(30);
+        b.setTextColor(Color.WHITE);
+        GradientDrawable d = new GradientDrawable();
+        d.setShape(GradientDrawable.OVAL);
+        d.setColor(0x6606373B);
+        b.setBackground(d);
+        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(dp(52), dp(52));
+        lp.gravity = gravity;
+        lp.setMargins(dp(8), 0, dp(8), 0);
+        b.setLayoutParams(lp);
+        return b;
+    }
+
+    private void closeScreenshotOverlay() {
+        if (screenshotOverlay != null && screenshotOverlay.getParent() != null) {
+            ((ViewGroup) screenshotOverlay.getParent()).removeView(screenshotOverlay);
+        }
+        screenshotOverlay = null;
+    }
+
+    /** Cartao do repositorio GitHub na pagina do app. */
+    private void renderGithubRepoCard(LinearLayout section, final AppEntry e,
+                                      GithubSource.RepoInfo info) {
+        section.removeAllViews();
+        section.addView(sectionTitle("Repositório no GitHub"));
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setPadding(dp(14), dp(12), dp(14), dp(12));
+        GradientDrawable bgd = new GradientDrawable();
+        bgd.setCornerRadius(dp(16));
+        bgd.setColor(SURFACE);
+        bgd.setStroke(1, BORDER);
+        card.setBackground(bgd);
+        LinearLayout top = new LinearLayout(this);
+        top.setOrientation(LinearLayout.HORIZONTAL);
+        top.setGravity(Gravity.CENTER_VERTICAL);
+        ImageView avatar = new ImageView(this);
+        avatar.setLayoutParams(new LinearLayout.LayoutParams(dp(42), dp(42)));
+        avatar.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        String avatarUrl = info != null && !info.avatarUrl.isEmpty()
+                ? info.avatarUrl
+                : "https://github.com/" + e.author + ".png?size=128";
+        icons.loadUrl(avatarUrl, avatar, 128);
+        top.addView(avatar);
+        LinearLayout names = new LinearLayout(this);
+        names.setOrientation(LinearLayout.VERTICAL);
+        names.setPadding(dp(12), 0, 0, 0);
+        names.addView(text(e.githubRepo, 15, TEXT, true));
+        long stars = info != null ? info.stars : e.githubStars;
+        String language = info != null && !info.language.isEmpty()
+                ? info.language : e.githubLanguage;
+        String license = info != null && !info.license.isEmpty()
+                ? info.license : e.license;
+        String meta = stars >= 0 ? "★ " + formatStars(stars) + " estrelas" : "Release oficial";
+        if (!language.isEmpty()) meta += " • " + language;
+        if (!license.isEmpty()) meta += " • " + license;
+        names.addView(text(meta, 12, BLUE_DARK, true));
+        top.addView(names);
+        card.addView(top);
+        String description = info != null && !info.description.isEmpty()
+                ? info.description : e.githubDescription;
+        if (!description.isEmpty()) {
+            TextView desc = text(description, 13, MUTED, false);
+            desc.setPadding(0, dp(8), 0, 0);
+            card.addView(desc);
+        }
+        Button open = secondaryButton("Abrir repositório no GitHub");
+        open.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                openUrl("https://github.com/" + e.githubRepo);
+            }
+        });
+        card.addView(open);
+        section.addView(card);
+        animateIn(card, 0);
+    }
+
+    /** Metadados + imagens do README, sob demanda e sem travar a pagina. */
+    private void loadGithubDetail(final AppEntry e, final LinearLayout shotsSection,
+                                  final LinearLayout githubSection) {
+        bg.execute(new Runnable() {
+            @Override public void run() {
+                GithubSource.RepoInfo info = null;
+                List<String> images = null;
+                try { info = GithubSource.fetchRepoInfo(e.githubRepo); }
+                catch (Exception ignored) { }
+                if (e.screenshots.isEmpty()) {
+                    try {
+                        images = GithubSource.fetchReadmeImages(e.githubRepo,
+                                info != null ? info.defaultBranch : "main");
+                    } catch (Exception ignored) { }
+                }
+                final GithubSource.RepoInfo finalInfo = info;
+                final List<String> finalImages = images;
+                main.post(new Runnable() {
+                    @Override public void run() {
+                        if (detailEntry != e) return;
+                        if (finalInfo != null) {
+                            e.githubStars = finalInfo.stars;
+                            e.githubLanguage = finalInfo.language;
+                            e.githubDescription = finalInfo.description;
+                            if (!finalInfo.license.isEmpty()) e.license = finalInfo.license;
+                            renderGithubRepoCard(githubSection, e, finalInfo);
+                        }
+                        if (finalImages != null && !finalImages.isEmpty()
+                                && e.screenshots.isEmpty()) {
+                            e.screenshots = new ArrayList<>(finalImages);
+                            renderScreenshots(shotsSection, e, e.screenshots);
                         }
                     }
                 });
