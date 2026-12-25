@@ -142,6 +142,246 @@ public class TestParser {
             check("repo " + kv[0] + " parseia com APK", !repoApps.isEmpty());
             check("repo " + kv[0] + " icones resolviveis (Briar nao publica icone)", icons > 0 || kv[0].equals("briar"));
         }
+
+        // 6) GitHub: parse de release (asset certo, digest, versao)
+        String release = "{\"tag_name\":\"v1.13.1\",\"published_at\":\"2026-12-01T10:00:00Z\","
+                + "\"body\":\"Novidades\\n- correcoes\",\"assets\":["
+                + "{\"name\":\"Seal-1.13.1-x86_64-release.apk\",\"size\":111,\"digest\":\"sha256:aaaa\","
+                + "\"browser_download_url\":\"https://github.com/JunkFood02/Seal/releases/download/v1.13.1/x86.apk\"},"
+                + "{\"name\":\"Seal-1.13.1-universal-release.apk\",\"size\":222,"
+                + "\"digest\":\"sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\","
+                + "\"browser_download_url\":\"https://github.com/JunkFood02/Seal/releases/download/v1.13.1/universal.apk\"}]}";
+        GithubSource.Project seal = null;
+        for (GithubSource.Project pr : GithubSource.CURATED) {
+            if (pr.repo.equals("JunkFood02/Seal")) seal = pr;
+        }
+        AppEntry gh = GithubSource.parseRelease(release, seal);
+        check("github release parseia", gh != null && "github".equals(gh.source));
+        check("github escolhe universal, nao x86", gh != null
+                && gh.apkName.contains("universal") && gh.size == 222);
+        check("github digest vira hash", gh != null && gh.hash.length() == 64);
+        check("github versao da tag", gh != null && gh.versionName.equals("1.13.1")
+                && gh.versionCode > 0 && gh.lastUpdated > 0);
+        check("github hasApk e url direta", gh != null && gh.hasApk()
+                && gh.apkUrl().startsWith("https://github.com/"));
+        check("github icone do dono", gh != null
+                && gh.iconUrl().equals("https://github.com/JunkFood02.png?size=128"));
+        check("github curados >= 12", GithubSource.CURATED.length >= 12);
+        check("github repo input url", GithubSource.parseRepoInput(
+                "https://github.com/localsend/localsend/").equals("localsend/localsend"));
+        boolean ghInvalid = false;
+        try { GithubSource.parseRepoInput("sem-barra"); }
+        catch (IllegalArgumentException e) { ghInvalid = true; }
+        check("github repo invalido rejeitado", ghInvalid);
+
+        // 7) Algoritmo Para voce: historico Multimidia/Internet prioriza essas
+        Recommender rec = new Recommender();
+        List<AppEntry> catalog = new ArrayList<>();
+        String[][] fake = {
+            {"a.video", "Video Livre", "player de video e musica", "Multimedia"},
+            {"a.musica", "Musica Livre", "player de musica offline", "Multimedia"},
+            {"a.chat", "Chat Livre", "mensagens pela internet", "Internet"},
+            {"a.banco", "Banco Livre", "financas e contas", "Finance Manager"},
+            {"a.jogo", "Jogo Livre", "jogo de logica", "Puzzle Game"},
+            {"a.foto", "Foto Livre", "galeria de fotos e video", "Multimedia"},
+        };
+        for (String[] f : fake) {
+            AppEntry e = new AppEntry();
+            e.packageName = f[0]; e.name = f[1]; e.summary = f[2];
+            e.categories.add(f[3]);
+            e.apkName = f[0] + ".apk"; e.hash = "0123456789abcdef0123456789abcdef";
+            e.lastUpdated = System.currentTimeMillis();
+            catalog.add(e);
+        }
+        rec.record(catalog.get(0), 5.0);   // instalou video
+        rec.record(catalog.get(1), 1.0);   // abriu musica
+        rec.recordCategory("Internet");
+        rec.recordSearch("video musica");
+        Set<String> installed = new HashSet<>(Arrays.asList("a.video"));
+        List<AppEntry> reco = rec.recommend(catalog, installed,
+                System.currentTimeMillis(), 4);
+        check("reco exclui instalado", !reco.contains(catalog.get(0)));
+        check("reco prioriza multimidia/internet no topo",
+                reco.size() >= 2 && (reco.get(0).categories.contains("Multimedia")
+                        || reco.get(0).categories.contains("Internet")));
+        check("reco banco/jogo nao lideram",
+                !reco.get(0).packageName.equals("a.banco")
+                        && !reco.get(0).packageName.equals("a.jogo"));
+        Map<String, String> catNames = new HashMap<>();
+        catNames.put("Multimedia", "Multimídia");
+        check("reco motivo legivel", rec.reason(catalog.get(5), catNames)
+                .contains("Multimídia"));
+        Recommender restored = Recommender.deserialize(rec.serialize());
+        check("reco persiste sinais", restored.hasSignals()
+                && restored.score(catalog.get(5), System.currentTimeMillis()) > 0);
+        rec.clear();
+        check("reco apagar aprendizado", !rec.hasSignals());
+
+        // 8) Busca/desempenho (0.7.1): catalogo real expandido p/ 6134 apps,
+        // como no aparelho do Davi. Antes: busca "t" ~272 ms e recommend
+        // ~293 ms na JVM da VM, na thread principal, a cada tecla/aba.
+        List<AppEntry> big = new ArrayList<>(apps);
+        int extra = 0;
+        while (big.size() < 6134) {
+            AppEntry src = apps.get(extra++ % apps.size());
+            AppEntry e = new AppEntry();
+            e.packageName = src.packageName + ".extra" + extra;
+            e.name = src.name; e.summary = src.summary; e.author = src.author;
+            e.categories = src.categories; e.lastUpdated = src.lastUpdated;
+            e.added = src.added; e.apkName = src.apkName; e.hash = src.hash;
+            e.versionCode = src.versionCode; e.versionName = src.versionName;
+            big.add(e);
+        }
+        for (AppEntry e : big) e.prepareSearchText();
+        Recommender recPerf = new Recommender();
+        for (int k = 0; k < 30; k++) recPerf.record(big.get(k * 37 % big.size()), 2.0);
+        long nowPerf = System.currentTimeMillis();
+        for (String q : new String[]{"t", "te", "ter", "termux"}) {
+            long best = Long.MAX_VALUE;
+            SearchEngine.Result r = null;
+            for (int rep = 0; rep < 3; rep++) {
+                long ts = System.nanoTime();
+                r = SearchEngine.search(big, q, recPerf, nowPerf, null);
+                best = Math.min(best, System.nanoTime() - ts);
+            }
+            System.out.printf("busca nova '%s': %d resultados, %.1f ms%n",
+                    q, r.total, best / 1e6);
+            check("busca '" + q + "' rapida (<150 ms na VM)", best / 1e6 < 150);
+        }
+        SearchEngine.Result termux = SearchEngine.search(big, "termux", recPerf, nowPerf, null);
+        check("busca termux acha resultados", termux.total > 0);
+        check("busca termux: Termux no topo (relevancia manda)",
+                !termux.apps.isEmpty()
+                        && termux.apps.get(0).displayName().equalsIgnoreCase("Termux"));
+        SearchEngine.Result multi = SearchEngine.search(big, "termux terminal", null, nowPerf, null);
+        check("busca multi-termo exige todos os termos",
+                multi.total > 0 && multi.total <= termux.total);
+        SearchEngine.Result accent = SearchEngine.search(big, "musica", null, nowPerf, null);
+        SearchEngine.Result accent2 = SearchEngine.search(big, "música", null, nowPerf, null);
+        check("busca sem acento casa com acento", accent.total == accent2.total);
+        SearchEngine.Result cancelled = SearchEngine.search(big, "t", recPerf, nowPerf,
+                new SearchEngine.Cancel() {
+                    public boolean cancelled() { return true; }
+                });
+        check("busca obsoleta cancela cedo", cancelled.cancelled);
+        long bestReco = Long.MAX_VALUE;
+        for (int rep = 0; rep < 3; rep++) {
+            long tr = System.nanoTime();
+            recPerf.recommend(big, new HashSet<String>(), nowPerf, 12);
+            bestReco = Math.min(bestReco, System.nanoTime() - tr);
+        }
+        System.out.printf("recommend(12) novo: %.1f ms%n", bestReco / 1e6);
+        check("recommend rapido (<150 ms na VM)", bestReco / 1e6 < 150);
+        check("indice de busca com autor/categoria",
+                big.get(0).searchText.contains(AppEntry.fold(big.get(0).author))
+                        || big.get(0).author.isEmpty());
+
+        // 9) 0.8.0: capturas de tela do indice real
+        int comShots = 0, comFeature = 0;
+        AppEntry termuxApp = null;
+        for (AppEntry e : apps) {
+            if (!e.screenshots.isEmpty()) comShots++;
+            if (!e.featureGraphic.isEmpty()) comFeature++;
+            if (e.packageName.equals("com.termux")) termuxApp = e;
+        }
+        System.out.println("comShots=" + comShots + "/" + apps.size()
+                + " comFeature=" + comFeature);
+        check("maioria dos apps com capturas resolviveis", comShots > apps.size() * 0.7);
+        check("featureGraphic capturado", comFeature > 1000);
+        check("termux tem capturas com URL do repo", termuxApp != null
+                && !termuxApp.screenshots.isEmpty()
+                && termuxApp.screenshots.get(0).startsWith(
+                        "https://f-droid.org/repo/com.termux/")
+                && termuxApp.screenshots.get(0).contains("/phoneScreenshots/"));
+        check("capturas limitadas a 10", apps.stream()
+                .allMatch(e -> e.screenshots.size() <= 10));
+        String miniShots = "{\"apps\":[{\"packageName\":\"a.b\",\"name\":\"Teste\","
+                + "\"localized\":{\"en-US\":{\"phoneScreenshots\":[\"1.png\",\"2.png\"],"
+                + "\"featureGraphic\":\"featureGraphic_x=.png\"}},"
+                + "\"suggestedVersionCode\":\"5\",\"lastUpdated\":123}],"
+                + "\"packages\":{\"a.b\":[{\"apkName\":\"a.b_5.apk\","
+                + "\"hash\":\"0123456789abcdef0123456789abcdef\","
+                + "\"versionName\":\"1.0\",\"versionCode\":5,\"size\":1000,"
+                + "\"minSdkVersion\":26}]}}";
+        List<AppEntry> shotApps = new IndexParser("https://x/repo", "X", null)
+                .parse(new StringReader(miniShots));
+        check("screenshot URL montada", shotApps.size() == 1
+                && shotApps.get(0).screenshots.size() == 2
+                && shotApps.get(0).screenshots.get(0)
+                        .equals("https://x/repo/a.b/en-US/phoneScreenshots/1.png")
+                && shotApps.get(0).featureGraphic
+                        .equals("https://x/repo/a.b/en-US/featureGraphic_x=.png"));
+
+        // 10) 0.8.0: GitHub busca/metadados/README
+        check("github curados >= 25", GithubSource.CURATED.length >= 25);
+        String searchJson = "{\"total_count\":2,\"items\":["
+                + "{\"full_name\":\"localsend/localsend\",\"description\":\"Envia arquivos\","
+                + "\"language\":\"Dart\",\"stargazers_count\":42000,"
+                + "\"default_branch\":\"main\",\"pushed_at\":\"2026-12-20T10:00:00Z\","
+                + "\"license\":{\"spdx_id\":\"Apache-2.0\"},"
+                + "\"owner\":{\"login\":\"localsend\",\"avatar_url\":\"https://avatars.example/1\"}},"
+                + "{\"full_name\":\"a/b\",\"description\":null,\"language\":null,"
+                + "\"stargazers_count\":3,\"license\":null,\"owner\":{\"login\":\"a\"}}]}";
+        List<GithubSource.RepoInfo> found = GithubSource.parseSearchResults(searchJson);
+        check("busca github parseia itens", found.size() == 2
+                && found.get(0).repo.equals("localsend/localsend")
+                && found.get(0).stars == 42000
+                && found.get(0).language.equals("Dart")
+                && found.get(0).license.equals("Apache-2.0")
+                && found.get(0).avatarUrl.equals("https://avatars.example/1"));
+        String readme = "# App\n![badge](https://img.shields.io/badge/x.svg)\n"
+                + "![tela](docs/screenshot1.png)\n"
+                + "<img src=\"https://github.com/a/b/blob/main/shots/2.png\">\n"
+                + "![logo](assets/logo.png)\n";
+        List<String> readmeImgs = GithubSource.extractReadmeImages(readme, "a/b", "main");
+        check("readme imagens sem badge/logo", readmeImgs.size() == 2
+                && readmeImgs.get(0).equals(
+                        "https://raw.githubusercontent.com/a/b/main/docs/screenshot1.png")
+                && readmeImgs.get(1).equals(
+                        "https://raw.githubusercontent.com/a/b/main/shots/2.png"));
+
+        // 11) 0.8.0: filtros, ordenacao e sugestoes da pesquisa
+        List<AppEntry> filt = new ArrayList<>();
+        String[][] fake2 = {
+            {"f.um", "Video Um", "player", "Multimedia", "fdroid"},
+            {"f.dois", "Video Dois", "player", "Multimedia", "github"},
+            {"f.tres", "Video Tres", "player", "Internet", "github"},
+        };
+        for (int i = 0; i < fake2.length; i++) {
+            AppEntry e = new AppEntry();
+            e.packageName = fake2[i][0]; e.name = fake2[i][1]; e.summary = fake2[i][2];
+            e.categories.add(fake2[i][3]); e.source = fake2[i][4];
+            e.size = (3 - i) * 1000L; e.lastUpdated = 1000L * (i + 1);
+            e.prepareSearchText();
+            filt.add(e);
+        }
+        SearchEngine.Options onlyGh = new SearchEngine.Options();
+        onlyGh.source = "github";
+        check("filtro fonte github", SearchEngine.search(filt, "video", null,
+                System.currentTimeMillis(), null, onlyGh).total == 2);
+        SearchEngine.Options catOpt = new SearchEngine.Options();
+        catOpt.category = "Internet";
+        check("filtro categoria", SearchEngine.search(filt, "video", null,
+                System.currentTimeMillis(), null, catOpt).total == 1);
+        SearchEngine.Options instOpt = new SearchEngine.Options();
+        instOpt.installedOnly = true;
+        instOpt.installed = new HashSet<>(Arrays.asList("f.um"));
+        check("filtro instalados", SearchEngine.search(filt, "video", null,
+                System.currentTimeMillis(), null, instOpt).total == 1);
+        SearchEngine.Options sizeOpt = new SearchEngine.Options();
+        sizeOpt.sort = "tamanho";
+        SearchEngine.Result bySize = SearchEngine.search(filt, "video", null,
+                System.currentTimeMillis(), null, sizeOpt);
+        check("ordenacao menor tamanho", bySize.apps.get(0).packageName.equals("f.tres"));
+        SearchEngine.Options nameOpt = new SearchEngine.Options();
+        nameOpt.sort = "nome";
+        check("ordenacao nome", SearchEngine.search(filt, "video", null,
+                System.currentTimeMillis(), null, nameOpt)
+                .apps.get(0).packageName.equals("f.dois"));
+        List<String> sugg = SearchEngine.suggest(filt, "vid", 5);
+        check("sugestoes enquanto digita", sugg.size() == 3
+                && sugg.get(0).startsWith("Video"));
+
         System.out.println("RESULTADO " + passed + "/" + (passed + failed));
         if (failed > 0) System.exit(1);
     }
