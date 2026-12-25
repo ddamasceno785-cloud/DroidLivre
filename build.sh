@@ -12,7 +12,7 @@ export JAVA_HOME="${JAVA_HOME:-$TOOLCHAIN/jdk-17}"
 export PATH="$JAVA_HOME/bin:$PATH"
 BT="${BUILD_TOOLS:-$TOOLCHAIN/sdk/build-tools/34.0.0}"
 ANDROID_JAR="${ANDROID_JAR:-$TOOLCHAIN/sdk/platforms/android-34/android.jar}"
-SAIDA="${SAIDA:-$PWD/build/DroidLivre-0.6.0.apk}"
+SAIDA="${SAIDA:-$PWD/build/DroidLivre-0.8.0.apk}"
 KEYSTORE="${LOJA_KEYSTORE:-$PWD/droidlivre.keystore}"
 PASS_FILE="${LOJA_KEYSTORE_PASS_FILE:-$PWD/.keystore.pass}"
 
@@ -85,7 +85,7 @@ sha256sum "$SAIDA"
 # Completude do dex: classes do Shizuku referenciadas precisam existir
 mkdir -p build/verify && (cd build/verify && unzip -o -q "$SAIDA" classes.dex)
  "$BT/dexdump" build/verify/classes.dex > build/verify/dex.txt
-for cls in "Lmoe/shizuku/server/IShizukuService;" "Lmoe/shizuku/server/IRemoteProcess;" "Lrikka/shizuku/ShizukuProvider;" "Ldev/davi/lojalivre/MainActivity;" "Ldev/davi/lojalivre/LojaApp;" "Ldev/davi/lojalivre/ApkProvider;" "Ldev/davi/lojalivre/RepoUrl;"; do
+for cls in "Lmoe/shizuku/server/IShizukuService;" "Lmoe/shizuku/server/IRemoteProcess;" "Lrikka/shizuku/ShizukuProvider;" "Ldev/davi/lojalivre/MainActivity;" "Ldev/davi/lojalivre/LojaApp;" "Ldev/davi/lojalivre/ApkProvider;" "Ldev/davi/lojalivre/RepoUrl;" "Ldev/davi/lojalivre/GithubSource;" "Ldev/davi/lojalivre/Recommender;" "Ldev/davi/lojalivre/SearchEngine;"; do
   if ! grep -qF "Class descriptor  : '$cls'" build/verify/dex.txt; then
     echo "ERRO: classe ausente no dex: $cls" >&2; exit 1
   fi

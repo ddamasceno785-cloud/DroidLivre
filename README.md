@@ -29,11 +29,23 @@ catálogos e apps vêm dos repositórios de terceiros listados abaixo.
 - Aba de atualizações comparando os apps instalados com o catálogo.
 - Tema claro, escuro ou seguindo o sistema, aplicado na hora, com contraste
   revisado nos dois temas.
-- Fonte GitHub: apps open source que publicam APK nas releases oficiais
-  (Obtainium, Shizuku, Seal, Mihon, LocalSend e mais), integrados ao
-  catalogo; da para adicionar repositorio GitHub personalizado (dono/repo).
-- Prateleira "Para voce": aprende localmente, sem conta e sem enviar dados,
-  quais tipos de app voce instala, abre e busca. Da para desligar e apagar
+- Fonte GitHub: mais de 30 apps open source que publicam APK nas releases
+  oficiais (Obtainium, Shizuku, Seal, Mihon, LocalSend, Immich, Jellyfin,
+  Organic Maps e mais), integrados ao catálogo com prateleira própria
+  "Do GitHub". Dá para buscar repositórios direto no GitHub dentro da loja
+  e adicionar o projeto escolhido — só entra quem publica APK na release —
+  ou adicionar manualmente por dono/repo. A página do app mostra o
+  repositório, estrelas, linguagem e licença.
+- Capturas de tela na página de cada app, em carrossel com ampliação em
+  tela cheia (apps do GitHub usam as imagens do README do projeto).
+- Início com destaque do dia e chips de categorias; pesquisa avançada com
+  sugestões, buscas recentes, filtros por fonte/categoria/instalados e
+  ordenação, sem perder a velocidade.
+- Animações suaves no visual mais recente do Android (transições com mola,
+  cartões que respondem ao toque, esqueletos de carregamento), respeitando
+  a configuração de animações do sistema.
+- Prateleira "Para você": aprende localmente, sem conta e sem enviar dados,
+  quais tipos de app você instala, abre e busca. Dá para desligar e apagar
   o aprendizado nos Ajustes.
 - Cores da interface derivadas da logo, nos dois temas.
 
@@ -94,7 +106,7 @@ ou ajuste `JAVA_HOME`, `BUILD_TOOLS` e `ANDROID_JAR`:
 TOOLCHAIN=~/android-toolchain ./build.sh
 ```
 
-O APK sai em `build/DroidLivre-0.7.1.apk`. Se não houver keystore, o build
+O APK sai em `build/DroidLivre-0.8.0.apk`. Se não houver keystore, o build
 gera uma local (`droidlivre.keystore`, fora do Git pelo `.gitignore`).
 Guarde essa chave: versões novas precisam da mesma assinatura para
 instalar por cima.
