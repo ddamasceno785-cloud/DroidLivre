@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="dev.davi.lojalivre"
-    android:versionCode="9"
-    android:versionName="0.8.0">
+    android:versionCode="11"
+    android:versionName="0.9.0">
 
     <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="34" />
 
@@ -11,6 +11,9 @@
     <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES" />
     <uses-permission android:name="moe.shizuku.manager.permission.API_V23" />
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
+    <!-- so Android 8/9: salvar APK em Downloads (10+ usa MediaStore) -->
+    <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE"
+        android:maxSdkVersion="28" />
 
     <queries>
         <intent>
@@ -44,6 +47,14 @@
         <meta-data
             android:name="moe.shizuku.client.V3_SUPPORT"
             android:value="true" />
+
+        <receiver
+            android:name=".SessionInstallReceiver"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="dev.davi.lojalivre.SESSION_INSTALL" />
+            </intent-filter>
+        </receiver>
 
         <provider
             android:name=".ApkProvider"

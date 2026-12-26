@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build da DroidLivre sem Gradle: aapt2 -> javac -> d8 -> zipalign -> apksigner.
+# Build da DroidLivre (antes Loja Livre) sem Gradle: aapt2 -> javac -> d8 -> zipalign -> apksigner.
 # Requer JDK 17 e Android SDK (build-tools 34 + platform android-34).
 # Shizuku 13.1.5 completo (Maven Central): api + provider + aidl + shared.
 # Sem aidl/shared o dex referencia moe.shizuku.server.* inexistente e o app
@@ -7,14 +7,14 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
-TOOLCHAIN="${TOOLCHAIN:-$HOME/android-toolchain}"
+TOOLCHAIN="${TOOLCHAIN:-$HOME/workspace/android-toolchain}"
 export JAVA_HOME="${JAVA_HOME:-$TOOLCHAIN/jdk-17}"
 export PATH="$JAVA_HOME/bin:$PATH"
 BT="${BUILD_TOOLS:-$TOOLCHAIN/sdk/build-tools/34.0.0}"
 ANDROID_JAR="${ANDROID_JAR:-$TOOLCHAIN/sdk/platforms/android-34/android.jar}"
-SAIDA="${SAIDA:-$PWD/build/DroidLivre-0.8.0.apk}"
-KEYSTORE="${LOJA_KEYSTORE:-$PWD/droidlivre.keystore}"
-PASS_FILE="${LOJA_KEYSTORE_PASS_FILE:-$PWD/.keystore.pass}"
+SAIDA="${SAIDA:-$HOME/workspace/your_files/DroidLivre-0.9.0.apk}"
+KEYSTORE="${LOJA_KEYSTORE:-$HOME/workspace/loja-livre/loja-livre.keystore}"
+PASS_FILE="${LOJA_KEYSTORE_PASS_FILE:-$HOME/workspace/loja-livre/.keystore.pass}"
 
 rm -rf build/gen build/classes build/dex build/libs
 mkdir -p build/gen build/classes build/dex build/libs
@@ -63,8 +63,8 @@ if [ ! -f "$KEYSTORE" ]; then
   fi
   keytool -genkeypair -keystore "$KEYSTORE" \
     -storepass "$(cat "$PASS_FILE")" -keypass "$(cat "$PASS_FILE")" \
-    -alias droidlivre -keyalg RSA -keysize 2048 -validity 10000 \
-    -dname "CN=DroidLivre, O=Davi Damasceno, C=BR"
+    -alias lojalivre -keyalg RSA -keysize 2048 -validity 10000 \
+    -dname "CN=Loja Livre, O=Davi Damasceno, C=BR"
   chmod 600 "$KEYSTORE"
 fi
 
@@ -85,7 +85,7 @@ sha256sum "$SAIDA"
 # Completude do dex: classes do Shizuku referenciadas precisam existir
 mkdir -p build/verify && (cd build/verify && unzip -o -q "$SAIDA" classes.dex)
  "$BT/dexdump" build/verify/classes.dex > build/verify/dex.txt
-for cls in "Lmoe/shizuku/server/IShizukuService;" "Lmoe/shizuku/server/IRemoteProcess;" "Lrikka/shizuku/ShizukuProvider;" "Ldev/davi/lojalivre/MainActivity;" "Ldev/davi/lojalivre/LojaApp;" "Ldev/davi/lojalivre/ApkProvider;" "Ldev/davi/lojalivre/RepoUrl;" "Ldev/davi/lojalivre/GithubSource;" "Ldev/davi/lojalivre/Recommender;" "Ldev/davi/lojalivre/SearchEngine;"; do
+for cls in "Lmoe/shizuku/server/IShizukuService;" "Lmoe/shizuku/server/IRemoteProcess;" "Lrikka/shizuku/ShizukuProvider;" "Ldev/davi/lojalivre/MainActivity;" "Ldev/davi/lojalivre/LojaApp;" "Ldev/davi/lojalivre/ApkProvider;" "Ldev/davi/lojalivre/RepoUrl;" "Ldev/davi/lojalivre/GithubSource;" "Ldev/davi/lojalivre/Recommender;" "Ldev/davi/lojalivre/SearchEngine;" "Ldev/davi/lojalivre/ImageMath;" "Ldev/davi/lojalivre/IconLoader;" "Ldev/davi/lojalivre/SelfUpdate;" "Ldev/davi/lojalivre/Installers;" "Ldev/davi/lojalivre/SessionInstallReceiver;"; do
   if ! grep -qF "Class descriptor  : '$cls'" build/verify/dex.txt; then
     echo "ERRO: classe ausente no dex: $cls" >&2; exit 1
   fi

@@ -3,8 +3,8 @@
 <img src="docs/logo.png" alt="Logo da DroidLivre" width="160">
 
 Loja de apps livres para Android, no estilo dos catálogos do F-Droid, com
-instalação direta pelo [Shizuku](https://shizuku.rikka.app/) ou pelo
-instalador do celular. Feita para aparelhos onde o instalador normal do
+instalação direta pelo [Shizuku](https://shizuku.rikka.app/), pelo
+instalador do celular e por outros métodos. Feita para aparelhos onde o instalador normal do
 Android está bloqueado ou instável — por exemplo, com a trava de FRP presa
 ativa — mas o Shizuku funciona.
 
@@ -29,7 +29,7 @@ catálogos e apps vêm dos repositórios de terceiros listados abaixo.
 - Aba de atualizações comparando os apps instalados com o catálogo.
 - Tema claro, escuro ou seguindo o sistema, aplicado na hora, com contraste
   revisado nos dois temas.
-- Fonte GitHub: mais de 30 apps open source que publicam APK nas releases
+- Fonte GitHub: 58 apps open source que publicam APK nas releases
   oficiais (Obtainium, Shizuku, Seal, Mihon, LocalSend, Immich, Jellyfin,
   Organic Maps e mais), integrados ao catálogo com prateleira própria
   "Do GitHub". Dá para buscar repositórios direto no GitHub dentro da loja
@@ -44,24 +44,38 @@ catálogos e apps vêm dos repositórios de terceiros listados abaixo.
 - Animações suaves no visual mais recente do Android (transições com mola,
   cartões que respondem ao toque, esqueletos de carregamento), respeitando
   a configuração de animações do sistema.
-- Prateleira "Para você": aprende localmente, sem conta e sem enviar dados,
-  quais tipos de app você instala, abre e busca. Dá para desligar e apagar
-  o aprendizado nos Ajustes.
+- Recomendações "Para você" e prateleiras "Porque você gosta de…":
+  aprendem localmente, sem conta e sem enviar dados, quais tipos de app
+  você instala, abre e busca — sem repetir apps entre prateleiras nem
+  recomendar os já instalados. Dá para desligar e apagar o aprendizado.
+- Auto-atualização: a loja confere as releases do próprio repositório no
+  GitHub, avisa quando sai versão nova e, se você ligar o interruptor,
+  baixa e instala sozinha pelo método escolhido.
+- Botão "Baixar arquivo do app": salva só o APK em `Downloads/DroidLivre/`,
+  com verificação SHA-256 quando houver, sem instalar nada.
 - Cores da interface derivadas da logo, nos dois temas.
 
 ## Métodos de instalação
 
-Nos Ajustes, você escolhe o método padrão; na página de cada app, um botão
-secundário usa o outro método só naquela instalação.
+A **central de instaladores** nos Ajustes mostra o estado real de cada
+método neste aparelho e deixa escolher o padrão; na página de cada app,
+"Outros instaladores…" usa outro método só naquela vez. Se um método
+falhar, a loja oferece escolher outro.
 
 - **Shizuku** (padrão): instala e atualiza direto como shell
   (`pm install -r -t`), sem passar pelo instalador do sistema. Requer o
   Shizuku ativo e autorizado. É o caminho para aparelhos onde o instalador
   normal está bloqueado.
-- **Instalador do celular**: caminho normal do Android. O app baixa,
-  verifica o SHA-256 e abre o instalador do sistema; o Android pede a
-  permissão de instalar apps desconhecidos. Em aparelho com trava de FRP
-  ativa, esse caminho pode ser recusado pelo sistema.
+- **InstallerX Revived**: envia o APK baixado e verificado para o
+  InstallerX instalar, se ele estiver instalado.
+- **Sessão do Android**: `PackageInstaller` do sistema, com confirmação
+  na tela.
+- **Instalador do celular**: caminho normal do Android. Em aparelho com
+  trava de FRP ativa, esse caminho pode ser recusado pelo sistema.
+- **Root**: instala como root (`su`), só habilitado se o root responder
+  no teste feito pela própria loja.
+- **Salvar e compartilhar**: baixa o arquivo para `Downloads/DroidLivre/`
+  e abre o compartilhamento para outro instalador escolhido por você.
 
 ## Lojas incluídas
 
@@ -106,7 +120,7 @@ ou ajuste `JAVA_HOME`, `BUILD_TOOLS` e `ANDROID_JAR`:
 TOOLCHAIN=~/android-toolchain ./build.sh
 ```
 
-O APK sai em `build/DroidLivre-0.8.0.apk`. Se não houver keystore, o build
+O APK sai em `build/DroidLivre-0.9.0.apk`. Se não houver keystore, o build
 gera uma local (`droidlivre.keystore`, fora do Git pelo `.gitignore`).
 Guarde essa chave: versões novas precisam da mesma assinatura para
 instalar por cima.
