@@ -60,7 +60,7 @@ import java.util.concurrent.Executors;
 public class MainActivity extends Activity {
     // Nome do app centralizado: trocar aqui (e o label do manifesto) renomeia a loja.
     static final String APP_NAME = "DroidLivre";
-    static final String APP_VERSION = "0.8.0";
+    static final String APP_VERSION = "0.9.0";
     // Cores pre-definidas da logo DroidLivre (amostradas da arte):
     // petroleo #06373B, azul #008DFF, verde #23CB4E, vermelho #FF2E2C,
     // amarelo #FFD404. Petroleo manda; facets sao acentos pontuais.
@@ -155,6 +155,9 @@ public class MainActivity extends Activity {
     private int lastStatusPercent = -2;
     private AppEntry detailEntry = null;
     private boolean syncing = false;
+    // 0.8.1: enquanto o cache nao foi lido, a tela e de carregamento,
+    // nunca "catalogo vazio" (reabertura do video do Davi)
+    private boolean catalogLoading = true;
     private boolean installing = false;
     private int updatesCount = 0;
 
@@ -205,6 +208,14 @@ public class MainActivity extends Activity {
     private List<String> currentSuggestions = new ArrayList<>();
     private View screenshotOverlay = null;
     private boolean githubScreenOpen = false;
+    // 0.9.0: auto-atualizacao, instaladores e download de arquivo
+    private LinearLayout updateBanner;
+    private SelfUpdate.Release selfUpdateRelease = null;
+    private boolean selfUpdateChecking = false;
+    private boolean rootChecking = false;
+    private java.util.concurrent.atomic.AtomicBoolean downloadCancel =
+            new java.util.concurrent.atomic.AtomicBoolean(false);
+    private Button detailCancelButton;
     private String githubQuery = "";
     private List<GithubSource.RepoInfo> githubResults = new ArrayList<>();
     private boolean animationsOn = true;
@@ -293,7 +304,7 @@ public class MainActivity extends Activity {
         if (store == null) return;
         setContentView(buildRoot());
         paintTabs();
-        if (detailEntry != null) showDetail(detailEntry);
+        if (detailEntry != null) openDetailSafe(detailEntry);
         else refreshCurrent();
         setStatus(lastStatus, lastStatusPercent);
     }
@@ -343,9 +354,15 @@ public class MainActivity extends Activity {
         recommender = store.loadRecommender();
         icons = new IconLoader(this);
         setContentView(buildRoot());
+        catalogLoading = true;
         showTab("home");
         setStatus("Abrindo a loja…", -1);
         refreshInstalledAsync(true);
+        // auto-atualizacao: verifica em segundo plano, sem travar a
+        // abertura, no maximo 1x/dia (interruptor nos Ajustes)
+        main.postDelayed(new Runnable() {
+            @Override public void run() { checkSelfUpdate(false); }
+        }, 3000);
         bg.execute(new Runnable() {
             @Override public void run() {
                 boolean had = false;
@@ -353,6 +370,7 @@ public class MainActivity extends Activity {
                 final boolean hadCache = had;
                 main.post(new Runnable() {
                     @Override public void run() {
+                        catalogLoading = false;
                         refreshCurrent();
                         if (!hadCache) {
                             setStatus("Primeira abertura: baixando o catálogo aos poucos…", -1);
@@ -428,23 +446,62 @@ public class MainActivity extends Activity {
     }
 
     // ---------------- animacoes (visual Android 16/17, custo baixo) ----------------
-    /** Entrada suave com fisica de mola: so alpha/translacao, curta. */
-    private void animateIn(View v, long delayMs) {
-        if (!animationsOn || v == null) return;
+    /**
+     * Entrada suave SO com alpha (0.8.1). A 0.8.0 deslocava cada
+     * prateleira/cartao 18dp para baixo com atraso em cascata: rolando
+     * durante a entrada, titulos e cartoes se sobrepunham na tela
+     * (video do Davi). Alpha nao desloca nada, e o fim/cancelamento
+     * sempre restaura o estado normal da view.
+     */
+    private void animateIn(final View v, long delayMs) {
+        if (v == null) return;
+        resetTransform(v);
+        if (!animationsOn) return;
         v.setAlpha(0f);
-        v.setTranslationY(dp(18));
-        v.animate().alpha(1f).translationY(0f)
-                .setDuration(320).setStartDelay(delayMs)
-                .setInterpolator(new OvershootInterpolator(0.7f)).start();
+        v.animate().alpha(1f)
+                .setDuration(240).setStartDelay(Math.min(delayMs, 120L))
+                .setInterpolator(new DecelerateInterpolator())
+                .withEndAction(new Runnable() {
+                    @Override public void run() { resetTransform(v); }
+                })
+                .start();
     }
 
     private void animateContentIn() {
-        if (!animationsOn || content == null || content.getChildCount() == 0) return;
-        View child = content.getChildAt(0);
+        if (content == null || content.getChildCount() == 0) return;
+        final View child = content.getChildAt(0);
+        resetTransform(child);
+        if (!animationsOn) return;
         child.setAlpha(0f);
-        child.setTranslationY(dp(14));
-        child.animate().alpha(1f).translationY(0f).setDuration(260)
-                .setInterpolator(new DecelerateInterpolator()).start();
+        child.animate().alpha(1f).setDuration(220)
+                .setInterpolator(new DecelerateInterpolator())
+                .withEndAction(new Runnable() {
+                    @Override public void run() { resetTransform(child); }
+                })
+                .start();
+    }
+
+    /** Cancela animacao e volta a view ao estado normal, sem residuos. */
+    private void resetTransform(View v) {
+        if (v == null) return;
+        try { v.animate().cancel(); } catch (Throwable ignored) { }
+        v.setAlpha(1f);
+        v.setTranslationX(0f);
+        v.setTranslationY(0f);
+        v.setScaleX(1f);
+        v.setScaleY(1f);
+    }
+
+    /** Limpa transformacoes de uma arvore inteira (Inicio reaproveitado). */
+    private void resetTransformsDeep(View v) {
+        if (v == null) return;
+        resetTransform(v);
+        if (v instanceof ViewGroup) {
+            ViewGroup group = (ViewGroup) v;
+            for (int i = 0; i < group.getChildCount(); i++) {
+                resetTransformsDeep(group.getChildAt(i));
+            }
+        }
     }
 
     /** Leve escala ao tocar (cartoes e chips), sem custo de layout. */
@@ -459,7 +516,13 @@ public class MainActivity extends Activity {
                         || event.getAction() == MotionEvent.ACTION_CANCEL) {
                     view.animate().scaleX(1f).scaleY(1f)
                             .setDuration(160)
-                            .setInterpolator(new OvershootInterpolator(1.2f)).start();
+                            .setInterpolator(new OvershootInterpolator(1.2f))
+                            .withEndAction(new Runnable() {
+                                @Override public void run() {
+                                    view.setScaleX(1f);
+                                    view.setScaleY(1f);
+                                }
+                            }).start();
                 }
                 return false; // nao consome: clique continua funcionando
             }
@@ -635,6 +698,19 @@ public class MainActivity extends Activity {
         statusRow.addView(statusRetry);
         root.addView(statusRow);
 
+        // banner discreto de atualizacao da propria loja (0.9.0)
+        updateBanner = new LinearLayout(this);
+        updateBanner.setOrientation(LinearLayout.HORIZONTAL);
+        updateBanner.setGravity(Gravity.CENTER_VERTICAL);
+        updateBanner.setPadding(dp(16), dp(8), dp(10), dp(8));
+        GradientDrawable bannerBg = new GradientDrawable();
+        bannerBg.setColor(ACCENT_SOFT);
+        bannerBg.setStroke(1, BORDER);
+        updateBanner.setBackground(bannerBg);
+        updateBanner.setVisibility(View.GONE);
+        root.addView(updateBanner);
+        paintSelfUpdateBanner();
+
         content = new FrameLayout(this);
         content.setLayoutParams(new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
@@ -755,9 +831,26 @@ public class MainActivity extends Activity {
             homeScroll = scroll;
             LinearLayout page = new LinearLayout(this);
             page.setOrientation(LinearLayout.VERTICAL);
-            TextView empty = text(syncing
-                    ? "Baixando o catálogo aos poucos…\nOs apps vão aparecendo aqui."
-                    : "Catálogo vazio. Toque em Tentar de novo ou sincronize nos Ajustes.",
+            if (catalogLoading || syncing) {
+                // cache ainda lendo (ou primeira sincronizacao): esqueleto
+                // + aviso, nunca "catalogo vazio" se pode haver cache
+                page.addView(skeletonCard(150));
+                page.addView(skeletonCard(64));
+                page.addView(skeletonCard(180));
+                TextView loadingText = text(catalogLoading
+                        ? "Abrindo o catálogo guardado…"
+                        : "Baixando o catálogo aos poucos…\nOs apps vão aparecendo aqui.",
+                        15, MUTED, false);
+                loadingText.setGravity(Gravity.CENTER);
+                loadingText.setPadding(dp(24), dp(18), dp(24), dp(24));
+                page.addView(loadingText);
+                scroll.addView(page);
+                content.removeAllViews();
+                content.addView(scroll);
+                return;
+            }
+            TextView empty = text(
+                    "Catálogo vazio. Toque em Tentar de novo ou sincronize nos Ajustes.",
                     15, MUTED, false);
             empty.setGravity(Gravity.CENTER);
             empty.setPadding(dp(24), dp(48), dp(24), dp(24));
@@ -777,6 +870,7 @@ public class MainActivity extends Activity {
                 ((ViewGroup) cachedHomeView.getParent()).removeView(cachedHomeView);
             }
             homeScroll = (ScrollView) cachedHomeView;
+            resetTransformsDeep(cachedHomeView);
             content.removeAllViews();
             content.addView(cachedHomeView);
             return;
@@ -802,32 +896,71 @@ public class MainActivity extends Activity {
         bg.execute(new Runnable() {
             @Override public void run() {
                 // dados das prateleiras fora da thread principal
-                final List<String[]> shelfMeta = new ArrayList<>(); // titulo, secao, categoria
+                // meta: titulo, secao, categoria, subtitulo
+                final List<String[]> shelfMeta = new ArrayList<>();
                 final List<List<AppEntry>> shelfData = new ArrayList<>();
+                final java.util.Set<String> recoUsed = new java.util.HashSet<>();
+                List<AppEntry> forYou = new ArrayList<>();
                 if (store.recommendationsEnabled()) {
-                    List<AppEntry> forYou = recommender.recommend(catalog,
-                            installed, System.currentTimeMillis(), 10);
-                    if (!forYou.isEmpty()) {
-                        shelfMeta.add(new String[]{"Para você", "foryou", null});
-                        shelfData.add(forYou);
-                    }
+                    forYou = recommender.recommend(catalog,
+                            installed, System.currentTimeMillis(), 12);
+                    for (AppEntry e : forYou) recoUsed.add(e.packageName);
                 }
                 // destaque do dia: primeiro recomendado/recente com arte
                 AppEntry featured = null;
-                for (List<AppEntry> shelf : shelfData) {
-                    for (AppEntry e : shelf) {
-                        if (!e.featureGraphic.isEmpty() || !e.screenshots.isEmpty()) {
-                            featured = e; break;
-                        }
+                for (AppEntry e : forYou) {
+                    if (!e.featureGraphic.isEmpty() || !e.screenshots.isEmpty()) {
+                        featured = e; break;
                     }
-                    if (featured != null) break;
                 }
                 if (featured == null) {
                     for (AppEntry e : catalog) {
-                        if (!e.featureGraphic.isEmpty()) { featured = e; break; }
+                        if (!e.featureGraphic.isEmpty()
+                                && !installed.contains(e.packageName)) {
+                            featured = e; break;
+                        }
                     }
                 }
                 final AppEntry featuredApp = featured;
+                if (featuredApp != null) recoUsed.add(featuredApp.packageName);
+                if (store.recommendationsEnabled()) {
+                    // destaque nao repete na prateleira de recomendados
+                    List<AppEntry> recoShelf = new ArrayList<>();
+                    for (AppEntry e : forYou) {
+                        if (featuredApp == null
+                                || !e.packageName.equals(featuredApp.packageName)) {
+                            recoShelf.add(e);
+                        }
+                    }
+                    if (!recoShelf.isEmpty()) {
+                        shelfMeta.add(new String[]{"Recomendados para você", "foryou", null,
+                                recommender.hasSignals()
+                                        ? "Baseado no que você instala, abre e busca"
+                                        : "Para começar: recentes e bem avaliados pela comunidade"});
+                        shelfData.add(recoShelf);
+                    }
+                    // prateleiras por afinidade, sem repetir apps nem
+                    // mostrar instalados como recomendacao (0.9.0)
+                    java.util.Map<String, String> catNames = new HashMap<>();
+                    for (String[] c : CATEGORIES) catNames.put(c[0], c[1]);
+                    List<Recommender.Shelf> affinity = recommender.affinityShelves(
+                            catalog, installed, recoUsed,
+                            System.currentTimeMillis(), 10, 3);
+                    for (Recommender.Shelf shelf : affinity) {
+                        String title = "categoria".equals(shelf.kind)
+                                ? "Porque você gosta de "
+                                        + (catNames.containsKey(shelf.key)
+                                                ? catNames.get(shelf.key) : shelf.key)
+                                : "Mais de " + shelf.key;
+                        String section = "categoria".equals(shelf.kind)
+                                ? "affinity-cat:" + shelf.key
+                                : "affinity-author:" + shelf.key;
+                        shelfMeta.add(new String[]{title, section, null,
+                                "Selecionados pelo seu gosto, sem repetir os de cima"});
+                        shelfData.add(shelf.apps);
+                        for (AppEntry e : shelf.apps) recoUsed.add(e.packageName);
+                    }
+                }
                 // prateleira propria do GitHub (0.8.0)
                 List<AppEntry> githubApps = new ArrayList<>();
                 for (AppEntry e : catalog) {
@@ -835,19 +968,28 @@ public class MainActivity extends Activity {
                     if (githubApps.size() >= 10) break;
                 }
                 if (!githubApps.isEmpty()) {
-                    shelfMeta.add(new String[]{"Do GitHub", "github", null});
+                    shelfMeta.add(new String[]{"Do GitHub", "github", null,
+                            GithubSource.CURATED.length
+                                    + " projetos livres com APK nas releases oficiais"});
                     shelfData.add(githubApps);
                 }
-                shelfMeta.add(new String[]{"Atualizados recentemente", "recent", null});
+                shelfMeta.add(new String[]{"Atualizados recentemente", "recent", null,
+                        "Novidades fresquinhas dos repositórios"});
                 shelfData.add(topRecent(catalog, 10));
-                shelfMeta.add(new String[]{"Novidades", "new", null});
+                shelfMeta.add(new String[]{"Novidades", "new", null,
+                        "Apps que acabaram de entrar no catálogo"});
                 shelfData.add(topNew(catalog, 10));
                 Map<String, List<AppEntry>> byShelf = shelfApps(catalog);
+                int categoryShelves = 0;
                 for (String[] shelf : SHELVES) {
+                    // com afinidade na tela, menos prateleiras genericas:
+                    // Inicio rico sem pesar a rolagem no Moto e22
+                    if (shelfMeta.size() >= 8 && categoryShelves >= 4) break;
                     List<AppEntry> apps = byShelf.get(shelf[0]);
                     if (apps != null && apps.size() >= 4) {
-                        shelfMeta.add(new String[]{shelf[1], null, shelf[0]});
+                        shelfMeta.add(new String[]{shelf[1], null, shelf[0], null});
                         shelfData.add(apps);
+                        categoryShelves++;
                     }
                 }
                 main.post(new Runnable() {
@@ -875,8 +1017,9 @@ public class MainActivity extends Activity {
         for (int i = index; i < end; i++) {
             String[] m = meta.get(i);
             int before = page.getChildCount();
+            String subtitle = m.length > 3 ? m[3] : null;
             if (m[2] != null) addShelfCategory(page, m[0], m[2], data.get(i));
-            else addShelf(page, m[0], m[1], data.get(i));
+            else addShelf(page, m[0], m[1], data.get(i), subtitle);
             for (int c = before; c < page.getChildCount(); c++) {
                 animateIn(page.getChildAt(c), (i - index) * 70L);
             }
@@ -944,7 +1087,7 @@ public class MainActivity extends Activity {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         String artUrl = !e.featureGraphic.isEmpty() ? e.featureGraphic
                 : (!e.screenshots.isEmpty() ? e.screenshots.get(0) : "");
-        if (!artUrl.isEmpty()) icons.loadUrl(artUrl, art, 900);
+        if (!artUrl.isEmpty()) icons.loadUrl(artUrl, art, 900, 2);
         hero.addView(art);
         // veu petroleo para o texto ler sobre qualquer arte
         View veil = new View(this);
@@ -981,7 +1124,7 @@ public class MainActivity extends Activity {
         texts.addView(row);
         hero.addView(texts);
         hero.setOnClickListener(new View.OnClickListener() {
-            @Override public void onClick(View v) { showDetail(e); }
+            @Override public void onClick(View v) { openDetailSafe(e); }
         });
         addPressEffect(hero);
         animateIn(hero, 0);
@@ -1037,8 +1180,13 @@ public class MainActivity extends Activity {
 
     private void addShelf(LinearLayout page, final String title, final String section,
                           List<AppEntry> apps) {
+        addShelf(page, title, section, apps, null);
+    }
+
+    private void addShelf(LinearLayout page, final String title, final String section,
+                          List<AppEntry> apps, String subtitle) {
         if (apps.isEmpty()) return;
-        page.addView(shelfHeader(title, new View.OnClickListener() {
+        page.addView(shelfHeader(title, subtitle, new View.OnClickListener() {
             @Override public void onClick(View v) {
                 listPageTitle = title;
                 listPageSection = section;
@@ -1063,6 +1211,11 @@ public class MainActivity extends Activity {
     }
 
     private View shelfHeader(String title, View.OnClickListener seeAll) {
+        return shelfHeader(title, null, seeAll);
+    }
+
+    private View shelfHeader(String title, String subtitle,
+                             View.OnClickListener seeAll) {
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
         row.setGravity(Gravity.CENTER_VERTICAL);
@@ -1073,9 +1226,17 @@ public class MainActivity extends Activity {
         barLp.setMargins(0, 0, dp(8), 0);
         bar.setLayoutParams(barLp);
         row.addView(bar);
-        TextView t = text(title, 17, TEXT, true);
-        t.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        row.addView(t);
+        LinearLayout titles = new LinearLayout(this);
+        titles.setOrientation(LinearLayout.VERTICAL);
+        titles.setLayoutParams(new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        titles.addView(text(title, 17, TEXT, true));
+        if (subtitle != null && !subtitle.isEmpty()) {
+            TextView sub = text(subtitle, 11, MUTED, false);
+            sub.setMaxLines(1);
+            titles.addView(sub);
+        }
+        row.addView(titles);
         Button all = new Button(this);
         all.setText("Ver tudo ›");
         all.setAllCaps(false);
@@ -1158,7 +1319,7 @@ public class MainActivity extends Activity {
             card.addView(gh);
         }
         card.setOnClickListener(new View.OnClickListener() {
-            @Override public void onClick(View v) { showDetail(e); }
+            @Override public void onClick(View v) { openDetailSafe(e); }
         });
         addPressEffect(card);
         return card;
@@ -1467,6 +1628,18 @@ public class MainActivity extends Activity {
                 } else if ("foryou".equals(section)) {
                     out = recommender.recommend(catalog, installed,
                             System.currentTimeMillis(), 100);
+                } else if (section != null && section.startsWith("affinity-cat:")) {
+                    String cat = section.substring("affinity-cat:".length());
+                    for (AppEntry e : catalog) {
+                        if (e.categories.contains(cat) && e.hasApk()
+                                && !installed.contains(e.packageName)) out.add(e);
+                    }
+                } else if (section != null && section.startsWith("affinity-author:")) {
+                    String author = section.substring("affinity-author:".length());
+                    for (AppEntry e : catalog) {
+                        if (author.equals(e.author) && e.hasApk()
+                                && !installed.contains(e.packageName)) out.add(e);
+                    }
                 } else if ("github".equals(section)) {
                     for (AppEntry e : catalog) {
                         if ("github".equals(e.source)) out.add(e);
@@ -1589,7 +1762,7 @@ public class MainActivity extends Activity {
         updateMoreButton();
         listView.setOnItemClickListener(new AdapterView.OnItemClickListener() {
             @Override public void onItemClick(AdapterView<?> parent, View view, int pos, long id) {
-                if (pos < filtered.size()) showDetail(filtered.get(pos));
+                if (pos < filtered.size()) openDetailSafe(filtered.get(pos));
             }
         });
         page.addView(listView, new LinearLayout.LayoutParams(
@@ -1706,9 +1879,8 @@ public class MainActivity extends Activity {
         head.setPadding(dp(10), dp(4), dp(10), 0);
         page.addView(head);
         TextView sub = text("Comparado com os apps instalados neste aparelho. "
-                + "Atualiza pelo método escolhido nos Ajustes ("
-                + (Store.INSTALL_SYSTEM.equals(store.installMethod())
-                        ? "instalador do celular" : "Shizuku") + ").", 13, MUTED, false);
+                + "Atualiza pelo instalador escolhido nos Ajustes ("
+                + Installers.label(store.installMethod()) + ").", 13, MUTED, false);
         sub.setPadding(dp(10), dp(4), dp(10), dp(8));
         page.addView(sub);
         listView = new ListView(this);
@@ -1720,7 +1892,7 @@ public class MainActivity extends Activity {
         listView.setAdapter(adapter);
         listView.setOnItemClickListener(new AdapterView.OnItemClickListener() {
             @Override public void onItemClick(AdapterView<?> parent, View view, int pos, long id) {
-                if (pos < filtered.size()) showDetail(filtered.get(pos));
+                if (pos < filtered.size()) openDetailSafe(filtered.get(pos));
             }
         });
         page.addView(listView, new LinearLayout.LayoutParams(
@@ -1780,8 +1952,8 @@ public class MainActivity extends Activity {
         aboutTexts.setOrientation(LinearLayout.VERTICAL);
         aboutTexts.setPadding(dp(12), 0, 0, 0);
         aboutTexts.addView(text(APP_NAME + " " + APP_VERSION, 18, TEXT, true));
-        aboutTexts.addView(text("Catálogo dos repositórios F-Droid, download com "
-                + "verificação SHA-256 e instalação direta pelo Shizuku.", 12, MUTED, false));
+        aboutTexts.addView(text("Apps livres do F-Droid e do GitHub, download com "
+                + "verificação SHA-256 e vários instaladores.", 12, MUTED, false));
         about.addView(aboutTexts);
         page.addView(about);
 
@@ -1799,27 +1971,78 @@ public class MainActivity extends Activity {
                     }
                 }));
 
-        page.addView(sectionTitle("Método de instalação"));
-        page.addView(text("Como a loja instala e atualiza apps. Dá para usar o "
-                + "outro método em um app específico pelo botão secundário "
-                + "na página dele.", 13, MUTED, false));
-        page.addView(choiceRow(
-                new String[]{"Shizuku", "Instalador do celular"},
-                new String[]{Store.INSTALL_SHIZUKU, Store.INSTALL_SYSTEM},
-                store.installMethod(),
-                new ChoiceListener() {
-                    @Override public void onChoice(String value) {
-                        store.setInstallMethod(value);
-                        showSettings();
+        // ---- atualizacoes da propria loja (0.9.0) ----
+        page.addView(sectionTitle("Atualizações da loja"));
+        page.addView(text("A DroidLivre confere as releases do seu repositório "
+                + "no GitHub (" + SelfUpdate.REPO + ") e avisa quando sai "
+                + "versão nova. Nada é instalado em silêncio sem o "
+                + "interruptor de atualizar automaticamente ligado.",
+                13, MUTED, false));
+        if (selfUpdateRelease != null
+                && SelfUpdate.isNewer(selfUpdateRelease.version, APP_VERSION)
+                && selfUpdateRelease.hasApk()) {
+            TextView avail = text("Versão " + selfUpdateRelease.version
+                    + " disponível (" + AppEntry.formatSize(selfUpdateRelease.size)
+                    + "). Você está na " + APP_VERSION + ".", 14, GREEN_DARK, true);
+            avail.setPadding(0, dp(6), 0, 0);
+            page.addView(avail);
+            if (!selfUpdateRelease.notes.trim().isEmpty()) {
+                String notes = AppEntry.stripHtml(selfUpdateRelease.notes);
+                if (notes.length() > 600) notes = notes.substring(0, 600) + "…";
+                page.addView(text(notes, 12, MUTED, false));
+            }
+            Button updateNow = primaryButton(
+                    "Atualizar a DroidLivre para " + selfUpdateRelease.version);
+            updateNow.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) { startSelfUpdate(); }
+            });
+            page.addView(updateNow);
+        } else {
+            long lastCheck = store.selfUpdateLastCheck();
+            page.addView(text("Você está na versão " + APP_VERSION + "."
+                    + (lastCheck > 0
+                            ? " Última verificação: " + formatDate(lastCheck) + "."
+                            : " Ainda não verificou nesta versão."),
+                    13, MUTED, false));
+        }
+        Button checkUpdate = secondaryButton(selfUpdateChecking
+                ? "Verificando…" : "Verificar atualização agora");
+        checkUpdate.setEnabled(!selfUpdateChecking);
+        checkUpdate.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { checkSelfUpdate(true); }
+        });
+        page.addView(checkUpdate);
+        page.addView(switchRow("Verificar automaticamente ao abrir",
+                "No máximo uma vez por dia, sem travar a abertura.",
+                store.selfUpdateCheckEnabled(),
+                new SwitchListener() {
+                    @Override public void onSwitch(boolean checked) {
+                        store.setSelfUpdateCheckEnabled(checked);
+                        toast(checked ? "Verificação automática ligada"
+                                : "Verificação automática desligada");
                     }
                 }));
-        if (Store.INSTALL_SYSTEM.equals(store.installMethod())) {
-            TextView warn = text("Atenção: o instalador do celular é o caminho "
-                    + "normal do Android. Em aparelhos com trava de FRP ativa, "
-                    + "ele pode recusar a instalação — nesse caso, volte para "
-                    + "o Shizuku.", 13, WARN, false);
-            warn.setPadding(0, dp(4), 0, dp(4));
-            page.addView(warn);
+        page.addView(switchRow("Atualizar automaticamente",
+                "Ao achar versão nova, baixa e instala sozinha pelo método "
+                        + "de instalação escolhido. Desligado, só avisa.",
+                store.selfUpdateAutoEnabled(),
+                new SwitchListener() {
+                    @Override public void onSwitch(boolean checked) {
+                        store.setSelfUpdateAutoEnabled(checked);
+                        toast(checked
+                                ? "A loja vai se atualizar sozinha quando houver versão nova"
+                                : "A loja só vai avisar; você toca para atualizar");
+                    }
+                }));
+
+        // ---- central de instaladores (0.9.0) ----
+        page.addView(sectionTitle("Central de instaladores"));
+        page.addView(text("Escolha o instalador padrão. Na página de cada app "
+                + "dá para usar outro só naquela vez. O estado mostra o que "
+                + "realmente está disponível neste aparelho.", 13, MUTED, false));
+        Installers.State[] states = installerStates();
+        for (final Installers.State state : states) {
+            page.addView(installerCard(state, true));
         }
 
         page.addView(sectionTitle("Shizuku"));
@@ -2104,6 +2327,38 @@ public class MainActivity extends Activity {
 
         content.removeAllViews();
         content.addView(scroll);
+    }
+
+    private interface SwitchListener { void onSwitch(boolean checked); }
+
+    /** Linha titulo + descricao + interruptor (Ajustes). */
+    private View switchRow(String title, String description, boolean checked,
+                           final SwitchListener listener) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(0, dp(8), 0, dp(4));
+        LinearLayout texts = new LinearLayout(this);
+        texts.setOrientation(LinearLayout.VERTICAL);
+        texts.setLayoutParams(new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        texts.addView(text(title, 15, TEXT, true));
+        if (description != null && !description.isEmpty()) {
+            texts.addView(text(description, 12, MUTED, false));
+        }
+        row.addView(texts);
+        Switch sw = new Switch(this);
+        sw.setChecked(checked);
+        styleSwitch(sw);
+        sw.setOnCheckedChangeListener(
+                new android.widget.CompoundButton.OnCheckedChangeListener() {
+                    @Override public void onCheckedChanged(
+                            android.widget.CompoundButton b, boolean isChecked) {
+                        listener.onSwitch(isChecked);
+                    }
+                });
+        row.addView(sw);
+        return row;
     }
 
     private interface ChoiceListener { void onChoice(String value); }
@@ -2506,7 +2761,51 @@ public class MainActivity extends Activity {
     }
 
     // ---------------- detalhe ----------------
+    /** Clique num app nunca fecha a loja: erro vira aviso + registro. */
+    private void openDetailSafe(final AppEntry e) {
+        try {
+            showDetail(e);
+        } catch (Throwable t) {
+            LojaApp.writeError(this, t);
+            detailEntry = null;
+            toast("Não consegui abrir este app agora. "
+                    + "O erro ficou guardado nos Ajustes.");
+            try { refreshCurrent(); } catch (Throwable ignored) { }
+        }
+    }
+
+    /** Dados nulos vindos de cache/rede nao podem derrubar a pagina. */
+    private void sanitize(AppEntry e) {
+        if (e.packageName == null) e.packageName = "";
+        if (e.name == null) e.name = "";
+        if (e.summary == null) e.summary = "";
+        if (e.description == null) e.description = "";
+        if (e.whatsNew == null) e.whatsNew = "";
+        if (e.author == null) e.author = "";
+        if (e.license == null) e.license = "";
+        if (e.repoName == null) e.repoName = "";
+        if (e.versionName == null) e.versionName = "";
+        if (e.source == null) e.source = "fdroid";
+        if (e.githubRepo == null) e.githubRepo = "";
+        if (e.featureGraphic == null) e.featureGraphic = "";
+        if (e.githubLanguage == null) e.githubLanguage = "";
+        if (e.githubDescription == null) e.githubDescription = "";
+        if (e.categories == null) e.categories = new ArrayList<>();
+        if (e.permissions == null) e.permissions = new ArrayList<>();
+        if (e.nativeCode == null) e.nativeCode = new ArrayList<>();
+        if (e.screenshots == null) e.screenshots = new ArrayList<>();
+        // remove URLs vazias/nulas das capturas
+        List<String> shots = new ArrayList<>();
+        for (String url : e.screenshots) {
+            if (url != null && !url.trim().isEmpty()) shots.add(url);
+            if (shots.size() >= 10) break;
+        }
+        e.screenshots = shots;
+    }
+
     private void showDetail(final AppEntry e) {
+        if (e == null) return;
+        sanitize(e);
         detailEntry = e;
         if (store != null && store.recommendationsEnabled()) {
             recommender.record(e, 1.0);
@@ -2556,6 +2855,15 @@ public class MainActivity extends Activity {
         page.addView(progress);
         final TextView progressLabel = text("", 12, MUTED, false);
         page.addView(progressLabel);
+        detailCancelButton = secondaryButton("Cancelar download");
+        detailCancelButton.setVisibility(View.GONE);
+        detailCancelButton.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                downloadCancel.set(true);
+                progressLabel.setText("Cancelando…");
+            }
+        });
+        page.addView(detailCancelButton);
 
         if (installed != null && !e.isUpdateFor(installed)) {
             Button open = primaryButton("Abrir app");
@@ -2568,33 +2876,46 @@ public class MainActivity extends Activity {
             page.addView(text("Este app ainda está chegando no catálogo. "
                     + "Aguarde a sincronização terminar para instalar.", 14, MUTED, false));
         } else {
-            final boolean systemMethod = Store.INSTALL_SYSTEM.equals(store.installMethod());
+            final String method = store.installMethod();
             String verb = installed != null ? "Atualizar" : "Instalar";
-            Button install = primaryButton(verb + (systemMethod
-                    ? " pelo instalador do celular" : " pelo Shizuku"));
+            Button install = primaryButton(verb + " pelo "
+                    + Installers.label(method));
             install.setEnabled(compatible && !installing);
             install.setOnClickListener(new View.OnClickListener() {
                 @Override public void onClick(View v) {
-                    installFlow(e, progress, progressLabel, systemMethod);
+                    installWithMethod(e, method, progress, progressLabel);
                 }
             });
             page.addView(install);
-            Button other = secondaryButton(systemMethod
-                    ? "Usar o Shizuku desta vez" : "Usar o instalador do celular desta vez");
+            Button other = secondaryButton("Outros instaladores…");
             other.setEnabled(compatible && !installing);
             other.setOnClickListener(new View.OnClickListener() {
                 @Override public void onClick(View v) {
-                    installFlow(e, progress, progressLabel, !systemMethod);
+                    showInstallerPicker(e, progress, progressLabel);
                 }
             });
             page.addView(other);
-            if (systemMethod) {
+            if (Installers.SYSTEM.equals(method)) {
                 TextView warn = text("O instalador do celular é o caminho normal "
                         + "do Android e pode recusar em aparelho com trava de FRP. "
                         + "Se recusar, use o Shizuku.", 12, WARN, false);
                 warn.setPadding(0, dp(4), 0, 0);
                 page.addView(warn);
             }
+        }
+        if (e.hasApk()) {
+            // baixar so o arquivo, sem instalar (0.9.0)
+            Button downloadFile = secondaryButton("Baixar arquivo do app");
+            downloadFile.setEnabled(!installing);
+            downloadFile.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    downloadFileFlow(e, progress, progressLabel);
+                }
+            });
+            page.addView(downloadFile);
+            TextView dlNote = text("Salva o APK em Downloads/DroidLivre/, "
+                    + "sem instalar nada.", 12, MUTED, false);
+            page.addView(dlNote);
         }
         if (!compatible) {
             TextView warn = text("Este app não é compatível com este aparelho "
@@ -2629,14 +2950,23 @@ public class MainActivity extends Activity {
         shotsSection.setOrientation(LinearLayout.VERTICAL);
         page.addView(shotsSection);
         if (!e.screenshots.isEmpty()) {
-            renderScreenshots(shotsSection, e, e.screenshots);
+            try {
+                renderScreenshots(shotsSection, e, e.screenshots);
+            } catch (Throwable t) {
+                LojaApp.writeError(this, t);
+                shotsSection.removeAllViews();
+            }
         }
         final LinearLayout githubSection = new LinearLayout(this);
         githubSection.setOrientation(LinearLayout.VERTICAL);
         page.addView(githubSection);
         if ("github".equals(e.source) && !e.githubRepo.isEmpty()) {
-            renderGithubRepoCard(githubSection, e, null);
-            loadGithubDetail(e, shotsSection, githubSection);
+            try {
+                renderGithubRepoCard(githubSection, e, null);
+                loadGithubDetail(e, shotsSection, githubSection);
+            } catch (Throwable t) {
+                LojaApp.writeError(this, t);
+            }
         }
 
         // informacoes
@@ -2714,7 +3044,7 @@ public class MainActivity extends Activity {
     private void renderScreenshots(LinearLayout section, final AppEntry e,
                                    final List<String> shots) {
         section.removeAllViews();
-        if (shots == null || shots.isEmpty()) return;
+        if (shots == null || shots.isEmpty()) return; // sem captura, sem secao
         section.addView(sectionTitle("Capturas de tela"));
         HorizontalScrollView hsv = new HorizontalScrollView(this);
         hsv.setHorizontalScrollBarEnabled(false);
@@ -2734,7 +3064,7 @@ public class MainActivity extends Activity {
             LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(148), dp(264));
             lp.setMargins(0, 0, dp(10), 0);
             img.setLayoutParams(lp);
-            icons.loadUrl(url, img, 480);
+            icons.loadUrl(url, img, 480, 1);
             img.setOnClickListener(new View.OnClickListener() {
                 @Override public void onClick(View v) {
                     showScreenshotFullscreen(e, shots, shotIndex);
@@ -2793,7 +3123,7 @@ public class MainActivity extends Activity {
             @Override public void run() {
                 counter.setText(e.displayName() + "  •  " + (index[0] + 1)
                         + " de " + shots.size());
-                icons.loadUrl(shots.get(index[0]), img, 1080);
+                icons.loadUrl(shots.get(index[0]), img, 900, 0); // tela cheia: prioridade, decode dimensionado
                 if (animationsOn) {
                     img.setAlpha(0.4f);
                     img.animate().alpha(1f).setDuration(200).start();
@@ -3073,42 +3403,326 @@ public class MainActivity extends Activity {
         });
     }
 
-    private void installFlow(final AppEntry e, final ProgressBar progress,
-                             final TextView progressLabel, final boolean systemMethod) {
-        if (installing) return;
-        if (systemMethod) {
-            installFlowSystem(e, progress, progressLabel);
-            return;
+    // ---------------- instaladores (0.9.0) ----------------
+    private Runnable installFinishedCallback;
+    private AppEntry pendingDownloadEntry;
+    private ProgressBar pendingDownloadProgress;
+    private TextView pendingDownloadLabel;
+    private String bannerDismissedVersion = "";
+
+    private void beginInstallUi(ProgressBar progress, TextView label, String message) {
+        installing = true;
+        downloadCancel = new java.util.concurrent.atomic.AtomicBoolean(false);
+        progress.setVisibility(View.VISIBLE);
+        progress.setIndeterminate(true);
+        label.setText(message);
+        if (detailCancelButton != null
+                && detailCancelButton.getParent() != null) {
+            detailCancelButton.setVisibility(View.VISIBLE);
         }
+    }
+
+    private void endInstallUi(ProgressBar progress, TextView label) {
+        installing = false;
+        progress.setVisibility(View.GONE);
+        label.setText("");
+        if (detailCancelButton != null) {
+            detailCancelButton.setVisibility(View.GONE);
+        }
+        Runnable done = installFinishedCallback;
+        installFinishedCallback = null;
+        if (done != null) done.run();
+    }
+
+    private Store.Progress progressReporter(final ProgressBar progress,
+                                            final TextView label) {
+        return new Store.Progress() {
+            @Override public void onStatus(final String message, final int percent) {
+                main.post(new Runnable() {
+                    @Override public void run() {
+                        label.setText(message);
+                        if (percent >= 0) {
+                            progress.setIndeterminate(false);
+                            progress.setProgress(percent);
+                        }
+                    }
+                });
+            }
+        };
+    }
+
+    /** Estado honesto de cada instalador neste aparelho. */
+    private Installers.State[] installerStates() {
+        return Installers.states(
+                ShizukuInstaller.isAvailable(),
+                ShizukuInstaller.hasPermission(),
+                installerxPackage() != null,
+                store == null ? "desconhecido" : store.rootState());
+    }
+
+    private String installerxPackage() {
+        for (String pkg : Installers.INSTALLERX_PACKAGES) {
+            try {
+                getPackageManager().getPackageInfo(pkg, 0);
+                return pkg;
+            } catch (Exception ignored) { }
+        }
+        return null;
+    }
+
+    /** Cartao de um instalador na central dos Ajustes. */
+    private View installerCard(final Installers.State state, boolean inSettings) {
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setPadding(dp(14), dp(12), dp(14), dp(12));
+        GradientDrawable bgd = new GradientDrawable();
+        bgd.setCornerRadius(dp(14));
+        bgd.setColor(SURFACE);
+        bgd.setStroke(1, BORDER);
+        card.setBackground(bgd);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.setMargins(0, dp(4), 0, dp(4));
+        card.setLayoutParams(lp);
+
+        LinearLayout top = new LinearLayout(this);
+        top.setOrientation(LinearLayout.HORIZONTAL);
+        top.setGravity(Gravity.CENTER_VERTICAL);
+        TextView name = text(Installers.label(state.method), 15, TEXT, true);
+        name.setLayoutParams(new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        top.addView(name);
+        boolean isDefault = state.method.equals(store.installMethod());
+        TextView badge = text(isDefault ? "Padrão"
+                        : state.available ? "Disponível" : "Indisponível",
+                10, isDefault || state.available ? 0xFF0A2429 : Color.WHITE, true);
+        badge.setPadding(dp(8), dp(3), dp(8), dp(3));
+        GradientDrawable bb = new GradientDrawable();
+        bb.setCornerRadius(dp(999));
+        bb.setColor(isDefault ? YELLOW : state.available ? GREEN : 0xFF8A4B4B);
+        badge.setBackground(bb);
+        top.addView(badge);
+        card.addView(top);
+        card.addView(text(Installers.description(state.method), 12, MUTED, false));
+        card.addView(text(state.detail, 12,
+                state.available ? GREEN_DARK : WARN, false));
+
+        LinearLayout actions = new LinearLayout(this);
+        actions.setOrientation(LinearLayout.HORIZONTAL);
+        if (!isDefault) {
+            Button use = secondaryButton("Usar como padrão");
+            use.setEnabled(state.available);
+            use.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    store.setInstallMethod(state.method);
+                    toast(Installers.label(state.method) + " é o instalador padrão");
+                    if (inSettings) showSettings();
+                }
+            });
+            actions.addView(use);
+        }
+        if (Installers.INSTALLERX.equals(state.method) && !state.available) {
+            Button find = secondaryButton("Procurar na loja");
+            find.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    detailEntry = null;
+                    listPageTitle = null;
+                    currentTab = "home";
+                    paintTabs();
+                    if (searchField != null) {
+                        searchField.setText("InstallerX");
+                        searchField.setSelection(10);
+                    }
+                    query = "InstallerX";
+                    runSearch(query);
+                }
+            });
+            actions.addView(find);
+        }
+        if (Installers.ROOT.equals(state.method) && !state.available) {
+            Button test = secondaryButton(rootChecking ? "Testando…" : "Testar root");
+            test.setEnabled(!rootChecking);
+            test.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    detectRootAsync(new Runnable() {
+                        @Override public void run() {
+                            toast("sim".equals(store.rootState())
+                                    ? "Root disponível neste aparelho"
+                                    : "Sem root funcionando neste aparelho");
+                            if (inSettings) showSettings();
+                        }
+                    });
+                }
+            });
+            actions.addView(test);
+        }
+        if (actions.getChildCount() > 0) card.addView(actions);
+        return card;
+    }
+
+    /** Seletor "Outros instaladores" da pagina do app. */
+    private void showInstallerPicker(final AppEntry e, final ProgressBar progress,
+                                     final TextView progressLabel) {
+        final Installers.State[] states = installerStates();
+        String[] items = new String[states.length];
+        for (int i = 0; i < states.length; i++) {
+            items[i] = Installers.label(states[i].method)
+                    + (states[i].method.equals(store.installMethod()) ? " (padrão)" : "")
+                    + "\n" + states[i].detail;
+        }
+        dialog()
+                .setTitle("Instalar " + e.displayName() + " com…")
+                .setItems(items, new DialogInterface.OnClickListener() {
+                    @Override public void onClick(DialogInterface d, int which) {
+                        Installers.State state = states[which];
+                        if (state.available) {
+                            installWithMethod(e, state.method, progress, progressLabel);
+                        } else if (Installers.ROOT.equals(state.method)
+                                && "desconhecido".equals(store.rootState())) {
+                            toast("Testando root neste aparelho…");
+                            detectRootAsync(new Runnable() {
+                                @Override public void run() {
+                                    if ("sim".equals(store.rootState())) {
+                                        installWithMethod(e, Installers.ROOT,
+                                                progress, progressLabel);
+                                    } else {
+                                        showInstallerUnavailable(e, state,
+                                                progress, progressLabel);
+                                    }
+                                }
+                            });
+                        } else {
+                            showInstallerUnavailable(e, state, progress, progressLabel);
+                        }
+                    }
+                })
+                .setNegativeButton("Cancelar", null)
+                .show();
+    }
+
+    private void showInstallerUnavailable(final AppEntry e, Installers.State state,
+                                          final ProgressBar progress,
+                                          final TextView progressLabel) {
+        AlertDialog.Builder b = dialog()
+                .setTitle(Installers.label(state.method) + " indisponível")
+                .setMessage(state.detail + "\n\n"
+                        + Installers.description(state.method))
+                .setPositiveButton("Escolher outro instalador",
+                        new DialogInterface.OnClickListener() {
+                            @Override public void onClick(DialogInterface d, int w) {
+                                showInstallerPicker(e, progress, progressLabel);
+                            }
+                        })
+                .setNegativeButton("Fechar", null);
+        if (Installers.INSTALLERX.equals(state.method)) {
+            b.setNeutralButton("Buscar no GitHub", new DialogInterface.OnClickListener() {
+                @Override public void onClick(DialogInterface d, int w) {
+                    showGithubSearch("InstallerX Revived");
+                }
+            });
+        }
+        b.show();
+    }
+
+    /** Falha de instalacao oferece outro metodo, sem beco sem saida. */
+    private void showInstallFailure(final AppEntry e, String title, String message,
+                                    final ProgressBar progress,
+                                    final TextView progressLabel) {
+        dialog()
+                .setTitle(title)
+                .setMessage(message)
+                .setPositiveButton("Escolher outro instalador",
+                        new DialogInterface.OnClickListener() {
+                            @Override public void onClick(DialogInterface d, int w) {
+                                showInstallerPicker(e, progress, progressLabel);
+                            }
+                        })
+                .setNegativeButton("Fechar", null)
+                .show();
+    }
+
+    /** Testa root (su) em segundo plano, com limite de tempo. */
+    private void detectRootAsync(final Runnable done) {
+        if (rootChecking) return;
+        rootChecking = true;
+        bg.execute(new Runnable() {
+            @Override public void run() {
+                boolean ok = false;
+                Process proc = null;
+                try {
+                    proc = new ProcessBuilder("su", "-c", "id")
+                            .redirectErrorStream(true).start();
+                    boolean finished = proc.waitFor(6,
+                            java.util.concurrent.TimeUnit.SECONDS);
+                    if (!finished) {
+                        proc.destroy();
+                    } else if (proc.exitValue() == 0) {
+                        java.io.ByteArrayOutputStream bos =
+                                new java.io.ByteArrayOutputStream();
+                        java.io.InputStream in = proc.getInputStream();
+                        byte[] buf = new byte[1024];
+                        int n;
+                        while ((n = in.read(buf)) >= 0) bos.write(buf, 0, n);
+                        ok = bos.toString("UTF-8").contains("uid=0");
+                    }
+                } catch (Throwable ignored) {
+                    ok = false;
+                } finally {
+                    if (proc != null) try { proc.destroy(); } catch (Throwable ignored) { }
+                }
+                final boolean result = ok;
+                main.post(new Runnable() {
+                    @Override public void run() {
+                        rootChecking = false;
+                        if (store != null) store.setRootState(result ? "sim" : "nao");
+                        if (done != null) done.run();
+                    }
+                });
+            }
+        });
+    }
+
+    /** Instala pelo metodo escolhido (padrao ou desta vez). */
+    private void installWithMethod(final AppEntry e, final String method,
+                                   final ProgressBar progress,
+                                   final TextView progressLabel) {
+        if (installing) return;
+        if (Installers.SYSTEM.equals(method)) {
+            installFlowSystem(e, progress, progressLabel);
+        } else if (Installers.SHIZUKU.equals(method)) {
+            installFlowShizuku(e, progress, progressLabel);
+        } else if (Installers.SHARE.equals(method)) {
+            downloadFileFlow(e, progress, progressLabel, true);
+        } else {
+            installFlowExternal(e, method, progress, progressLabel);
+        }
+    }
+
+    private void installFlowShizuku(final AppEntry e, final ProgressBar progress,
+                                    final TextView progressLabel) {
         if (!ShizukuInstaller.isAvailable()) {
             dialog()
                     .setTitle("Shizuku não está ativo")
                     .setMessage("Abra o Shizuku, inicie o serviço e tente de novo. "
-                            + "Ou instale desta vez pelo instalador do celular "
-                            + "(caminho normal do Android, que pode recusar em "
-                            + "aparelho com trava de FRP).")
-                    .setPositiveButton("Usar instalador do celular",
+                            + "Ou instale desta vez com outro instalador.")
+                    .setPositiveButton("Escolher outro instalador",
                             new DialogInterface.OnClickListener() {
                                 @Override public void onClick(DialogInterface d, int w) {
-                                    installFlow(e, progress, progressLabel, true);
+                                    showInstallerPicker(e, progress, progressLabel);
                                 }
                             })
                     .setNegativeButton("Entendi", null)
                     .show();
             return;
         }
-        installing = true;
-        progress.setVisibility(View.VISIBLE);
-        progress.setIndeterminate(true);
-        progressLabel.setText("Pedindo autorização ao Shizuku…");
+        beginInstallUi(progress, progressLabel, "Pedindo autorização ao Shizuku…");
         ShizukuInstaller.requestPermission(new ShizukuInstaller.PermissionCallback() {
             @Override public void onResult(final boolean granted) {
                 main.post(new Runnable() {
                     @Override public void run() {
                         if (!granted) {
-                            installing = false;
-                            progress.setVisibility(View.GONE);
-                            progressLabel.setText("");
+                            endInstallUi(progress, progressLabel);
                             toast("Permissão negada no Shizuku");
                             return;
                         }
@@ -3119,73 +3733,37 @@ public class MainActivity extends Activity {
         });
     }
 
-    /** Instala pelo instalador do celular (caminho normal do Android). */
+    /** Instalador do celular (caminho normal do Android). */
     private void installFlowSystem(final AppEntry e, final ProgressBar progress,
                                    final TextView progressLabel) {
-        if (Build.VERSION.SDK_INT >= 26 && !getPackageManager().canRequestPackageInstalls()) {
-            dialog()
-                    .setTitle("Permissão para instalar")
-                    .setMessage("Para usar o instalador do celular, o Android pede "
-                            + "que você autorize a " + APP_NAME + " a instalar apps. "
-                            + "Toque em \u201CAbrir configurações\u201D, ative a "
-                            + "permissão e volte para instalar. "
-                            + "Pelo Shizuku essa permissão não é necessária.")
-                    .setPositiveButton("Abrir configurações",
-                            new DialogInterface.OnClickListener() {
-                                @Override public void onClick(DialogInterface d, int w) {
-                                    try {
-                                        Intent intent = new Intent(
-                                                Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
-                                                Uri.parse("package:" + getPackageName()));
-                                        startActivity(intent);
-                                    } catch (Exception ex) {
-                                        toast("Não foi possível abrir as configurações");
-                                    }
-                                }
-                            })
-                    .setNegativeButton("Agora não", null)
-                    .show();
+        if (!canInstallPackages()) {
+            showInstallPermissionDialog(e, progress, progressLabel);
             return;
         }
-        installing = true;
-        progress.setVisibility(View.VISIBLE);
-        progress.setIndeterminate(true);
-        progressLabel.setText("Preparando download…");
+        beginInstallUi(progress, progressLabel, "Preparando download…");
+        final java.util.concurrent.atomic.AtomicBoolean cancel = downloadCancel;
         bg.execute(new Runnable() {
             @Override public void run() {
                 try {
-                    final File apk = store.downloadApk(e, new Store.Progress() {
-                        @Override public void onStatus(final String message, final int percent) {
-                            main.post(new Runnable() {
-                                @Override public void run() {
-                                    progressLabel.setText(message);
-                                    if (percent >= 0) {
-                                        progress.setIndeterminate(false);
-                                        progress.setProgress(percent);
-                                    }
-                                }
-                            });
-                        }
-                    });
+                    final File apk = store.downloadApk(e,
+                            progressReporter(progress, progressLabel), cancel);
                     main.post(new Runnable() {
                         @Override public void run() {
-                            installing = false;
-                            progress.setVisibility(View.GONE);
-                            progressLabel.setText("");
-                            openSystemInstaller(e, apk);
+                            endInstallUi(progress, progressLabel);
+                            openSystemInstaller(e, apk, progress, progressLabel);
                         }
                     });
                 } catch (final Exception ex) {
                     main.post(new Runnable() {
                         @Override public void run() {
-                            installing = false;
-                            progress.setVisibility(View.GONE);
-                            progressLabel.setText("");
-                            dialog()
-                                    .setTitle("Falha no download")
-                                    .setMessage(String.valueOf(ex.getMessage()))
-                                    .setPositiveButton("Fechar", null)
-                                    .show();
+                            endInstallUi(progress, progressLabel);
+                            if (!isCancel(ex)) {
+                                showInstallFailure(e, "Falha no download",
+                                        String.valueOf(ex.getMessage()),
+                                        progress, progressLabel);
+                            } else {
+                                toast("Download cancelado");
+                            }
                         }
                     });
                 }
@@ -3193,7 +3771,51 @@ public class MainActivity extends Activity {
         });
     }
 
-    private void openSystemInstaller(final AppEntry e, File apk) {
+    private boolean canInstallPackages() {
+        return Build.VERSION.SDK_INT < 26
+                || getPackageManager().canRequestPackageInstalls();
+    }
+
+    private void showInstallPermissionDialog(final AppEntry e,
+                                             final ProgressBar progress,
+                                             final TextView progressLabel) {
+        dialog()
+                .setTitle("Permissão para instalar")
+                .setMessage("Para usar o instalador do celular ou a sessão do "
+                        + "Android, o sistema pede que você autorize a "
+                        + APP_NAME + " a instalar apps. Toque em “Abrir "
+                        + "configurações”, ative a permissão e volte. "
+                        + "Pelo Shizuku essa permissão não é necessária.")
+                .setPositiveButton("Abrir configurações",
+                        new DialogInterface.OnClickListener() {
+                            @Override public void onClick(DialogInterface d, int w) {
+                                try {
+                                    Intent intent = new Intent(
+                                            Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                                            Uri.parse("package:" + getPackageName()));
+                                    startActivity(intent);
+                                } catch (Exception ex) {
+                                    toast("Não foi possível abrir as configurações");
+                                }
+                            }
+                        })
+                .setNeutralButton("Outro instalador",
+                        new DialogInterface.OnClickListener() {
+                            @Override public void onClick(DialogInterface d, int w) {
+                                showInstallerPicker(e, progress, progressLabel);
+                            }
+                        })
+                .setNegativeButton("Agora não", null)
+                .show();
+    }
+
+    private boolean isCancel(Exception ex) {
+        return ex.getMessage() != null && ex.getMessage().contains("cancelado");
+    }
+
+    private void openSystemInstaller(final AppEntry e, File apk,
+                                     final ProgressBar progress,
+                                     final TextView progressLabel) {
         try {
             Intent intent = new Intent(Intent.ACTION_VIEW);
             intent.setDataAndType(ApkProvider.uriFor(apk.getName()),
@@ -3202,81 +3824,546 @@ public class MainActivity extends Activity {
             startActivity(intent);
             toast("Abrindo o instalador do celular…");
         } catch (Exception ex) {
-            dialog()
-                    .setTitle("Instalador do celular não abriu")
-                    .setMessage("O Android não abriu o instalador: "
+            showInstallFailure(e, "Instalador do celular não abriu",
+                    "O Android não abriu o instalador: "
                             + ex.getClass().getSimpleName()
                             + (ex.getMessage() != null ? " — " + ex.getMessage() : "")
                             + "\n\nSe o aparelho tem trava de FRP ativa, esse "
                             + "caminho pode ser recusado pelo sistema. "
-                            + "Tente pelo Shizuku.")
-                    .setPositiveButton("Fechar", null)
-                    .show();
+                            + "Tente pelo Shizuku.",
+                    progress, progressLabel);
         }
     }
 
-    private void downloadAndInstall(final AppEntry e, final ProgressBar progress,
-                                    final TextView progressLabel) {
+    /** InstallerX, root e sessao do Android: baixa e entrega/instala. */
+    private void installFlowExternal(final AppEntry e, final String method,
+                                     final ProgressBar progress,
+                                     final TextView progressLabel) {
+        if (Installers.INSTALLERX.equals(method) && installerxPackage() == null) {
+            showInstallerUnavailable(e,
+                    Installers.stateFor(installerStates(), method),
+                    progress, progressLabel);
+            return;
+        }
+        if (Installers.SESSION.equals(method) && !canInstallPackages()) {
+            showInstallPermissionDialog(e, progress, progressLabel);
+            return;
+        }
+        if (Installers.ROOT.equals(method)
+                && !"sim".equals(store.rootState())) {
+            if ("desconhecido".equals(store.rootState())) {
+                toast("Testando root neste aparelho…");
+                detectRootAsync(new Runnable() {
+                    @Override public void run() {
+                        if ("sim".equals(store.rootState())) {
+                            installFlowExternal(e, method, progress, progressLabel);
+                        } else {
+                            showInstallerUnavailable(e,
+                                    Installers.stateFor(installerStates(), method),
+                                    progress, progressLabel);
+                        }
+                    }
+                });
+            } else {
+                showInstallerUnavailable(e,
+                        Installers.stateFor(installerStates(), method),
+                        progress, progressLabel);
+            }
+            return;
+        }
+        beginInstallUi(progress, progressLabel, "Preparando download…");
+        final java.util.concurrent.atomic.AtomicBoolean cancel = downloadCancel;
         bg.execute(new Runnable() {
             @Override public void run() {
                 try {
-                    File apk = store.downloadApk(e, new Store.Progress() {
-                        @Override public void onStatus(final String message, final int percent) {
-                            main.post(new Runnable() {
-                                @Override public void run() {
-                                    progressLabel.setText(message);
-                                    if (percent >= 0) {
-                                        progress.setIndeterminate(false);
-                                        progress.setProgress(percent);
-                                    }
+                    final File apk = store.downloadApk(e,
+                            progressReporter(progress, progressLabel), cancel);
+                    if (Installers.ROOT.equals(method)) {
+                        main.post(new Runnable() {
+                            @Override public void run() {
+                                progress.setIndeterminate(true);
+                                progressLabel.setText("Instalando como root…");
+                            }
+                        });
+                        final String error = installWithRoot(apk);
+                        main.post(new Runnable() {
+                            @Override public void run() {
+                                endInstallUi(progress, progressLabel);
+                                refreshInstalledAsync(true);
+                                if (error == null) {
+                                    recordInstalled(e);
+                                    toast(e.displayName() + " instalado (root)");
+                                    if (detailEntry == e) openDetailSafe(e);
+                                } else {
+                                    showInstallFailure(e, "Root não instalou",
+                                            error, progress, progressLabel);
                                 }
-                            });
-                        }
-                    });
+                            }
+                        });
+                        return;
+                    }
                     main.post(new Runnable() {
                         @Override public void run() {
-                            progress.setIndeterminate(true);
-                            progressLabel.setText("Instalando pelo Shizuku…");
-                        }
-                    });
-                    final String error = ShizukuInstaller.install(apk);
-                    main.post(new Runnable() {
-                        @Override public void run() {
-                            installing = false;
-                            progress.setVisibility(View.GONE);
-                            refreshInstalledAsync(true);
-                            if (error == null) {
-                                progressLabel.setText("");
-                                recommender.record(e, 5.0);
-                                saveRecommenderAsync();
-                                toast(e.displayName() + " instalado");
-                                showDetail(e);
-                            } else {
-                                progressLabel.setText("");
-                                dialog()
-                                        .setTitle("Não foi possível instalar")
-                                        .setMessage(error)
-                                        .setPositiveButton("Fechar", null)
-                                        .show();
+                            endInstallUi(progress, progressLabel);
+                            if (Installers.INSTALLERX.equals(method)) {
+                                openInstallerX(e, apk, progress, progressLabel);
+                            } else if (Installers.SESSION.equals(method)) {
+                                startSessionInstall(e, apk, progress, progressLabel);
                             }
                         }
                     });
                 } catch (final Exception ex) {
                     main.post(new Runnable() {
                         @Override public void run() {
-                            installing = false;
-                            progress.setVisibility(View.GONE);
-                            progressLabel.setText("");
-                            dialog()
-                                    .setTitle("Falha no download")
-                                    .setMessage(String.valueOf(ex.getMessage()))
-                                    .setPositiveButton("Fechar", null)
-                                    .show();
+                            endInstallUi(progress, progressLabel);
+                            if (!isCancel(ex)) {
+                                showInstallFailure(e, "Falha no download",
+                                        String.valueOf(ex.getMessage()),
+                                        progress, progressLabel);
+                            } else {
+                                toast("Download cancelado");
+                            }
                         }
                     });
                 }
             }
         });
+    }
+
+    private void recordInstalled(AppEntry e) {
+        recommender.record(e, 5.0);
+        saveRecommenderAsync();
+    }
+
+    private void openInstallerX(final AppEntry e, File apk,
+                                final ProgressBar progress,
+                                final TextView progressLabel) {
+        try {
+            String pkg = installerxPackage();
+            if (pkg == null) throw new IllegalStateException(
+                    "InstallerX Revived não está instalado");
+            Intent intent = new Intent(Intent.ACTION_VIEW);
+            intent.setDataAndType(ApkProvider.uriFor(apk.getName()),
+                    "application/vnd.android.package-archive");
+            intent.setPackage(pkg);
+            intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            startActivity(intent);
+            toast("Enviando para o InstallerX Revived…");
+        } catch (Exception ex) {
+            showInstallFailure(e, "InstallerX não abriu",
+                    String.valueOf(ex.getMessage()), progress, progressLabel);
+        }
+    }
+
+    /** Bloqueante (segundo plano): pm install como root. */
+    private String installWithRoot(File apk) {
+        Process proc = null;
+        try {
+            String path = apk.getAbsolutePath().replace("'", "'\\''");
+            proc = new ProcessBuilder("su", "-c",
+                    "pm install -r -t '" + path + "'")
+                    .redirectErrorStream(true).start();
+            java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream();
+            java.io.InputStream in = proc.getInputStream();
+            byte[] buf = new byte[4096];
+            int n;
+            while ((n = in.read(buf)) >= 0) bos.write(buf, 0, n);
+            int exit = proc.waitFor();
+            String out = bos.toString("UTF-8").trim();
+            if (exit == 0 && out.contains("Success")) return null;
+            return out.isEmpty() ? "pm install (root) falhou, código " + exit : out;
+        } catch (Throwable t) {
+            return "Erro no root: " + t.getClass().getSimpleName()
+                    + (t.getMessage() != null ? " " + t.getMessage() : "");
+        } finally {
+            if (proc != null) try { proc.destroy(); } catch (Throwable ignored) { }
+        }
+    }
+
+    /** Sessao do PackageInstaller, com confirmacao do Android. */
+    private void startSessionInstall(final AppEntry e, final File apk,
+                                     final ProgressBar progress,
+                                     final TextView progressLabel) {
+        bg.execute(new Runnable() {
+            @Override public void run() {
+                android.content.pm.PackageInstaller.Session session = null;
+                try {
+                    android.content.pm.PackageInstaller installer =
+                            getPackageManager().getPackageInstaller();
+                    android.content.pm.PackageInstaller.SessionParams params =
+                            new android.content.pm.PackageInstaller.SessionParams(
+                                    android.content.pm.PackageInstaller.SessionParams
+                                            .MODE_FULL_INSTALL);
+                    params.setAppPackageName(e.packageName);
+                    int sessionId = installer.createSession(params);
+                    session = installer.openSession(sessionId);
+                    try (java.io.OutputStream out = session.openWrite(
+                            "droidlivre", 0, apk.length());
+                         java.io.InputStream in = new java.io.BufferedInputStream(
+                                 new java.io.FileInputStream(apk))) {
+                        byte[] buf = new byte[65536];
+                        int n;
+                        while ((n = in.read(buf)) >= 0) out.write(buf, 0, n);
+                        session.fsync(out);
+                    }
+                    Intent intent = new Intent(MainActivity.this,
+                            SessionInstallReceiver.class);
+                    intent.setAction(SessionInstallReceiver.ACTION);
+                    android.app.PendingIntent pending = android.app.PendingIntent
+                            .getBroadcast(MainActivity.this, sessionId, intent,
+                                    android.app.PendingIntent.FLAG_UPDATE_CURRENT
+                                            | android.app.PendingIntent.FLAG_IMMUTABLE);
+                    session.commit(pending.getIntentSender());
+                    main.post(new Runnable() {
+                        @Override public void run() {
+                            toast("Sessão criada: confirme a instalação na tela do Android");
+                        }
+                    });
+                } catch (final Exception ex) {
+                    if (session != null) try { session.abandon(); }
+                    catch (Throwable ignored) { }
+                    main.post(new Runnable() {
+                        @Override public void run() {
+                            showInstallFailure(e, "Sessão do Android falhou",
+                                    String.valueOf(ex.getMessage()),
+                                    progress, progressLabel);
+                        }
+                    });
+                } finally {
+                    if (session != null) try { session.close(); }
+                    catch (Throwable ignored) { }
+                }
+            }
+        });
+    }
+
+    private void downloadAndInstall(final AppEntry e, final ProgressBar progress,
+                                    final TextView progressLabel) {
+        final java.util.concurrent.atomic.AtomicBoolean cancel = downloadCancel;
+        bg.execute(new Runnable() {
+            @Override public void run() {
+                try {
+                    File apk = store.downloadApk(e,
+                            progressReporter(progress, progressLabel), cancel);
+                    main.post(new Runnable() {
+                        @Override public void run() {
+                            progress.setIndeterminate(true);
+                            progressLabel.setText("Instalando pelo Shizuku…");
+                            if (detailCancelButton != null) {
+                                detailCancelButton.setVisibility(View.GONE);
+                            }
+                        }
+                    });
+                    final String error = ShizukuInstaller.install(apk);
+                    main.post(new Runnable() {
+                        @Override public void run() {
+                            endInstallUi(progress, progressLabel);
+                            refreshInstalledAsync(true);
+                            if (error == null) {
+                                recordInstalled(e);
+                                toast(e.displayName() + " instalado");
+                                if (detailEntry == e) openDetailSafe(e);
+                            } else {
+                                showInstallFailure(e, "Não foi possível instalar",
+                                        error, progress, progressLabel);
+                            }
+                        }
+                    });
+                } catch (final Exception ex) {
+                    main.post(new Runnable() {
+                        @Override public void run() {
+                            endInstallUi(progress, progressLabel);
+                            if (!isCancel(ex)) {
+                                showInstallFailure(e, "Falha no download",
+                                        String.valueOf(ex.getMessage()),
+                                        progress, progressLabel);
+                            } else {
+                                toast("Download cancelado");
+                            }
+                        }
+                    });
+                }
+            }
+        });
+    }
+
+    // ---------------- baixar arquivo do app (0.9.0) ----------------
+    private void downloadFileFlow(final AppEntry e, final ProgressBar progress,
+                                  final TextView progressLabel) {
+        downloadFileFlow(e, progress, progressLabel, false);
+    }
+
+    private void downloadFileFlow(final AppEntry e, final ProgressBar progress,
+                                  final TextView progressLabel,
+                                  final boolean shareAfter) {
+        if (installing) return;
+        if (Build.VERSION.SDK_INT < 29
+                && checkSelfPermission(android.Manifest.permission
+                        .WRITE_EXTERNAL_STORAGE)
+                        != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+            pendingDownloadEntry = e;
+            pendingDownloadProgress = progress;
+            pendingDownloadLabel = progressLabel;
+            requestPermissions(new String[]{
+                    android.Manifest.permission.WRITE_EXTERNAL_STORAGE}, 42);
+            toast("Autorize o armazenamento para salvar em Downloads");
+            return;
+        }
+        beginInstallUi(progress, progressLabel,
+                "Baixando o arquivo de " + e.displayName() + "…");
+        final java.util.concurrent.atomic.AtomicBoolean cancel = downloadCancel;
+        bg.execute(new Runnable() {
+            @Override public void run() {
+                try {
+                    final Store.SavedApk saved = store.saveApkToDownloads(e,
+                            progressReporter(progress, progressLabel), cancel);
+                    main.post(new Runnable() {
+                        @Override public void run() {
+                            endInstallUi(progress, progressLabel);
+                            if (shareAfter) {
+                                shareSavedApk(saved);
+                            } else {
+                                showSavedApkDialog(e, saved);
+                            }
+                        }
+                    });
+                } catch (final Exception ex) {
+                    main.post(new Runnable() {
+                        @Override public void run() {
+                            endInstallUi(progress, progressLabel);
+                            if (!isCancel(ex)) {
+                                showInstallFailure(e, "Não deu para baixar o arquivo",
+                                        String.valueOf(ex.getMessage()),
+                                        progress, progressLabel);
+                            } else {
+                                toast("Download cancelado");
+                            }
+                        }
+                    });
+                }
+            }
+        });
+    }
+
+    @Override public void onRequestPermissionsResult(int requestCode,
+            String[] permissions, int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (requestCode == 42 && pendingDownloadEntry != null) {
+            AppEntry e = pendingDownloadEntry;
+            ProgressBar progress = pendingDownloadProgress;
+            TextView label = pendingDownloadLabel;
+            pendingDownloadEntry = null;
+            if (grantResults.length > 0 && grantResults[0]
+                    == android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                downloadFileFlow(e, progress, label);
+            } else {
+                toast("Sem permissão de armazenamento, não dá para salvar em Downloads");
+            }
+        }
+    }
+
+    private void showSavedApkDialog(AppEntry e, final Store.SavedApk saved) {
+        dialog()
+                .setTitle("Arquivo baixado")
+                .setMessage(e.displayName() + " salvo em " + saved.displayPath
+                        + ".\nNada foi instalado.")
+                .setPositiveButton("Abrir arquivo", new DialogInterface.OnClickListener() {
+                    @Override public void onClick(DialogInterface d, int w) {
+                        openSavedApk(saved);
+                    }
+                })
+                .setNeutralButton("Compartilhar", new DialogInterface.OnClickListener() {
+                    @Override public void onClick(DialogInterface d, int w) {
+                        shareSavedApk(saved);
+                    }
+                })
+                .setNegativeButton("Fechar", null)
+                .show();
+    }
+
+    private void openSavedApk(Store.SavedApk saved) {
+        try {
+            Intent intent = new Intent(Intent.ACTION_VIEW);
+            intent.setDataAndType(saved.uri,
+                    "application/vnd.android.package-archive");
+            intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            startActivity(intent);
+        } catch (Exception ex) {
+            toast("Não foi possível abrir o arquivo: " + ex.getMessage());
+        }
+    }
+
+    private void shareSavedApk(Store.SavedApk saved) {
+        try {
+            Intent intent = new Intent(Intent.ACTION_SEND);
+            intent.setType("application/vnd.android.package-archive");
+            intent.putExtra(Intent.EXTRA_STREAM, saved.uri);
+            intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            startActivity(Intent.createChooser(intent,
+                    "Enviar " + saved.fileName + " para…"));
+        } catch (Exception ex) {
+            toast("Não foi possível compartilhar: " + ex.getMessage());
+        }
+    }
+
+    // ---------------- auto-atualizacao da loja (0.9.0) ----------------
+    private void paintSelfUpdateBanner() {
+        if (updateBanner == null) return;
+        updateBanner.removeAllViews();
+        if (selfUpdateRelease == null
+                || !SelfUpdate.isNewer(selfUpdateRelease.version, APP_VERSION)
+                || !selfUpdateRelease.hasApk()
+                || selfUpdateRelease.version.equals(bannerDismissedVersion)) {
+            updateBanner.setVisibility(View.GONE);
+            return;
+        }
+        TextView msg = text("DroidLivre " + selfUpdateRelease.version
+                + " disponível no GitHub", 13, TEXT, true);
+        msg.setLayoutParams(new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        updateBanner.addView(msg);
+        Button update = primaryButton("Atualizar");
+        LinearLayout.LayoutParams ulp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, dp(42));
+        ulp.setMargins(dp(8), 0, 0, 0);
+        update.setLayoutParams(ulp);
+        update.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { startSelfUpdate(); }
+        });
+        updateBanner.addView(update);
+        Button later = secondaryButton("Depois");
+        LinearLayout.LayoutParams llp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, dp(42));
+        llp.setMargins(dp(6), 0, 0, 0);
+        later.setLayoutParams(llp);
+        later.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                bannerDismissedVersion = selfUpdateRelease.version;
+                paintSelfUpdateBanner();
+            }
+        });
+        updateBanner.addView(later);
+        updateBanner.setVisibility(View.VISIBLE);
+    }
+
+    private void checkSelfUpdate(final boolean manual) {
+        if (store == null || selfUpdateChecking) return;
+        if (!manual) {
+            if (!store.selfUpdateCheckEnabled()) return;
+            long last = store.selfUpdateLastCheck();
+            if (System.currentTimeMillis() - last < 24L * 60 * 60 * 1000) return;
+        }
+        selfUpdateChecking = true;
+        if (manual) toast("Verificando atualização da DroidLivre no GitHub…");
+        bg.execute(new Runnable() {
+            @Override public void run() {
+                SelfUpdate.Release found = null;
+                String error = null;
+                try {
+                    found = GithubSource.fetchSelfUpdate();
+                } catch (Exception ex) {
+                    error = ex.getMessage();
+                }
+                final SelfUpdate.Release release = found;
+                final String failure = error;
+                main.post(new Runnable() {
+                    @Override public void run() {
+                        selfUpdateChecking = false;
+                        store.setSelfUpdateLastCheck(System.currentTimeMillis());
+                        if (failure != null) {
+                            if (manual) {
+                                dialog()
+                                        .setTitle("Não deu para verificar")
+                                        .setMessage(failure)
+                                        .setPositiveButton("Fechar", null)
+                                        .show();
+                            }
+                            if ("settings".equals(currentTab) && detailEntry == null) {
+                                showSettings();
+                            }
+                            return;
+                        }
+                        selfUpdateRelease = release;
+                        paintSelfUpdateBanner();
+                        boolean newer = release != null
+                                && SelfUpdate.isNewer(release.version, APP_VERSION)
+                                && release.hasApk();
+                        if ("settings".equals(currentTab) && detailEntry == null) {
+                            showSettings();
+                        }
+                        if (newer) {
+                            if (store.selfUpdateAutoEnabled() && !installing) {
+                                toast("Nova versão " + release.version
+                                        + ": atualizando automaticamente…");
+                                startSelfUpdate();
+                            } else if (manual) {
+                                toast("DroidLivre " + release.version + " disponível");
+                            }
+                        } else if (manual) {
+                            toast("Você já está na versão mais recente ("
+                                    + APP_VERSION + ")");
+                        }
+                    }
+                });
+            }
+        });
+    }
+
+    /** Baixa a release nova e instala pelo metodo escolhido. */
+    private void startSelfUpdate() {
+        if (installing) {
+            toast("Aguarde o download/instalação atual terminar");
+            return;
+        }
+        if (selfUpdateRelease == null || !selfUpdateRelease.hasApk()
+                || !SelfUpdate.isNewer(selfUpdateRelease.version, APP_VERSION)) {
+            checkSelfUpdate(true);
+            return;
+        }
+        final AppEntry entry = SelfUpdate.toAppEntry(selfUpdateRelease);
+        LinearLayout form = new LinearLayout(this);
+        form.setOrientation(LinearLayout.VERTICAL);
+        form.setPadding(dp(20), dp(8), dp(20), dp(8));
+        final TextView label = text("Baixando DroidLivre "
+                + selfUpdateRelease.version + " do GitHub…", 13, TEXT, false);
+        form.addView(label);
+        final ProgressBar progress = new ProgressBar(this, null,
+                android.R.attr.progressBarStyleHorizontal);
+        progress.setMax(100);
+        form.addView(progress);
+        String notes = AppEntry.stripHtml(selfUpdateRelease.notes);
+        if (notes.length() > 500) notes = notes.substring(0, 500) + "…";
+        if (!notes.trim().isEmpty()) {
+            TextView notesView = text(notes, 12, MUTED, false);
+            notesView.setPadding(0, dp(10), 0, 0);
+            form.addView(notesView);
+        }
+        final AlertDialog dialog = dialog()
+                .setTitle("Atualizando a DroidLivre")
+                .setView(form)
+                .setNegativeButton("Cancelar download",
+                        new DialogInterface.OnClickListener() {
+                            @Override public void onClick(DialogInterface d, int w) {
+                                downloadCancel.set(true);
+                            }
+                        })
+                .create();
+        dialog.setCanceledOnTouchOutside(false);
+        dialog.show();
+        installFinishedCallback = new Runnable() {
+            @Override public void run() {
+                try { dialog.dismiss(); } catch (Throwable ignored) { }
+            }
+        };
+        // compartilhar nao serve para se atualizar: cai para o Shizuku
+        String method = store.installMethod();
+        if (Installers.SHARE.equals(method)) method = Installers.SHIZUKU;
+        installWithMethod(entry, method, progress, label);
+        if (!installing) {
+            // metodo indisponivel abriu outro dialogo: fecha o progresso
+            installFinishedCallback = null;
+            try { dialog.dismiss(); } catch (Throwable ignored) { }
+        }
     }
 
     // ---------------- instalados ----------------

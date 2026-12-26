@@ -123,11 +123,38 @@ public class Store {
     public String themeMode() { return prefs.getString("theme", THEME_SYSTEM); }
     public void setThemeMode(String mode) { prefs.edit().putString("theme", mode).apply(); }
 
-    public static final String INSTALL_SHIZUKU = "shizuku";
-    public static final String INSTALL_SYSTEM = "sistema";
+    public static final String INSTALL_SHIZUKU = Installers.SHIZUKU;
+    public static final String INSTALL_SYSTEM = Installers.SYSTEM;
     public String installMethod() { return prefs.getString("install_method", INSTALL_SHIZUKU); }
     public void setInstallMethod(String method) {
         prefs.edit().putString("install_method", method).apply();
+    }
+
+    // ---------- auto-atualizacao da loja (0.9.0) ----------
+    public boolean selfUpdateCheckEnabled() {
+        return prefs.getBoolean("self_update_check", true);
+    }
+    public void setSelfUpdateCheckEnabled(boolean v) {
+        prefs.edit().putBoolean("self_update_check", v).apply();
+    }
+    public boolean selfUpdateAutoEnabled() {
+        return prefs.getBoolean("self_update_auto", false);
+    }
+    public void setSelfUpdateAutoEnabled(boolean v) {
+        prefs.edit().putBoolean("self_update_auto", v).apply();
+    }
+    public long selfUpdateLastCheck() {
+        return prefs.getLong("self_update_last_check", 0);
+    }
+    public void setSelfUpdateLastCheck(long when) {
+        prefs.edit().putLong("self_update_last_check", when).apply();
+    }
+    /** Estado do root ja testado: "sim", "nao" ou "desconhecido". */
+    public String rootState() {
+        return prefs.getString("root_state", "desconhecido");
+    }
+    public void setRootState(String state) {
+        prefs.edit().putString("root_state", state).apply();
     }
 
     // ---------- fonte GitHub + recomendacoes ----------
@@ -478,7 +505,7 @@ public class Store {
                             @Override public void onStatus(String message) {
                                 progress.onStatus(message, -1);
                             }
-                        });
+                        }, new File(context.getCacheDir(), "github-releases"));
                 merged.addAll(got);
                 prefs.edit().putInt("count_github", got.size())
                         .putLong("sync_github", System.currentTimeMillis())
@@ -604,6 +631,13 @@ public class Store {
 
     // ---------- download de APK ----------
     public File downloadApk(AppEntry entry, Progress progress) throws IOException {
+        return downloadApk(entry, progress, null);
+    }
+
+    /** Download verificado com cancelamento (botao Cancelar na pagina). */
+    public File downloadApk(AppEntry entry, Progress progress,
+                            java.util.concurrent.atomic.AtomicBoolean cancel)
+            throws IOException {
         File dir = new File(context.getCacheDir(), "apks");
         if (!dir.exists()) dir.mkdirs();
         File out = new File(dir, entry.apkName);
@@ -627,6 +661,9 @@ public class Store {
             long read = 0;
             int n;
             while ((n = in.read(buf)) >= 0) {
+                if (cancel != null && cancel.get()) {
+                    throw new IOException("Download cancelado");
+                }
                 os.write(buf, 0, n);
                 digest.update(buf, 0, n);
                 read += n;
@@ -650,6 +687,105 @@ public class Store {
                 ? "Download verificado (SHA-256 confere)"
                 : "Download concluido (release sem checksum publicado)", 100);
         return out;
+    }
+
+
+    /** Arquivo salvo em Downloads/DroidLivre/ ("baixar arquivo do app"). */
+    public static class SavedApk {
+        public android.net.Uri uri;
+        public String fileName = "";
+        public String displayPath = "";
+    }
+
+    /**
+     * Baixa (com SHA-256 quando houver) e salva o APK em
+     * Downloads/DroidLivre/, sem instalar nada. Android 10+ usa
+     * MediaStore (sem permissao ampla); Android 8/9 usa a pasta publica
+     * (permissao pedida pela tela antes de chamar).
+     */
+    public SavedApk saveApkToDownloads(AppEntry entry, Progress progress,
+                                       java.util.concurrent.atomic.AtomicBoolean cancel)
+            throws IOException {
+        File apk = downloadApk(entry, progress, cancel);
+        String fileName = Installers.savedFileName(
+                entry.displayName(), entry.versionName, entry.packageName);
+        progress.onStatus("Salvando " + fileName + " em Downloads/DroidLivre/…", -1);
+        SavedApk saved = new SavedApk();
+        saved.fileName = fileName;
+        if (android.os.Build.VERSION.SDK_INT >= 29) {
+            android.content.ContentResolver resolver = context.getContentResolver();
+            android.net.Uri collection = android.provider.MediaStore.Downloads
+                    .getContentUri(android.provider.MediaStore.VOLUME_EXTERNAL_PRIMARY);
+            // arquivo nosso com o mesmo nome: substitui em vez de duplicar
+            String selection = android.provider.MediaStore.MediaColumns.DISPLAY_NAME
+                    + "=? AND " + android.provider.MediaStore.MediaColumns.RELATIVE_PATH
+                    + " LIKE ?";
+            try {
+                resolver.delete(collection, selection,
+                        new String[]{fileName, "Download/DroidLivre%"});
+            } catch (Throwable ignored) { }
+            android.content.ContentValues values = new android.content.ContentValues();
+            values.put(android.provider.MediaStore.MediaColumns.DISPLAY_NAME, fileName);
+            values.put(android.provider.MediaStore.MediaColumns.MIME_TYPE,
+                    "application/vnd.android.package-archive");
+            values.put(android.provider.MediaStore.MediaColumns.RELATIVE_PATH,
+                    "Download/DroidLivre");
+            values.put(android.provider.MediaStore.MediaColumns.IS_PENDING, 1);
+            android.net.Uri uri = resolver.insert(collection, values);
+            if (uri == null) throw new IOException("O Android nao deixou criar o arquivo em Downloads");
+            try {
+                try (InputStream in = new BufferedInputStream(new FileInputStream(apk));
+                     OutputStream out = new BufferedOutputStream(
+                             resolver.openOutputStream(uri))) {
+                    byte[] buf = new byte[65536];
+                    long total = apk.length(), read = 0;
+                    int n;
+                    while ((n = in.read(buf)) >= 0) {
+                        if (cancel != null && cancel.get()) {
+                            throw new IOException("Download cancelado");
+                        }
+                        out.write(buf, 0, n);
+                        read += n;
+                        if (total > 0) {
+                            int pct = (int) Math.min(100, read * 100 / total);
+                            progress.onStatus("Salvando " + fileName + "… " + pct + "%", pct);
+                        }
+                    }
+                }
+                android.content.ContentValues done = new android.content.ContentValues();
+                done.put(android.provider.MediaStore.MediaColumns.IS_PENDING, 0);
+                resolver.update(uri, done, null, null);
+            } catch (IOException e) {
+                try { resolver.delete(uri, null, null); } catch (Throwable ignored) { }
+                throw e;
+            }
+            saved.uri = uri;
+            saved.displayPath = "Downloads/DroidLivre/" + fileName;
+        } else {
+            File dir = new File(android.os.Environment
+                    .getExternalStoragePublicDirectory(
+                            android.os.Environment.DIRECTORY_DOWNLOADS), "DroidLivre");
+            if (!dir.exists() && !dir.mkdirs()) {
+                throw new IOException("Nao foi possivel criar Downloads/DroidLivre");
+            }
+            File outFile = new File(dir, fileName);
+            try (InputStream in = new BufferedInputStream(new FileInputStream(apk));
+                 OutputStream out = new BufferedOutputStream(new FileOutputStream(outFile))) {
+                byte[] buf = new byte[65536];
+                int n;
+                while ((n = in.read(buf)) >= 0) {
+                    if (cancel != null && cancel.get()) {
+                        outFile.delete();
+                        throw new IOException("Download cancelado");
+                    }
+                    out.write(buf, 0, n);
+                }
+            }
+            saved.uri = android.net.Uri.fromFile(outFile);
+            saved.displayPath = "Downloads/DroidLivre/" + fileName;
+        }
+        progress.onStatus("Salvo em " + saved.displayPath, 100);
+        return saved;
     }
 
     public static String sha256(File f) throws IOException {
@@ -679,6 +815,7 @@ public class Store {
         deleteDir(new File(context.getCacheDir(), "apks"));
         deleteDir(new File(context.getCacheDir(), "icons"));
         deleteDir(new File(context.getCacheDir(), "shots"));
+        deleteDir(new File(context.getCacheDir(), "github-releases"));
         apps = new ArrayList<>();
         appsVersion++;
         lastSync = 0;
@@ -696,7 +833,7 @@ public class Store {
         HttpURLConnection conn = (HttpURLConnection) new URL(url).openConnection();
         conn.setConnectTimeout(15000);
         conn.setReadTimeout(30000);
-        conn.setRequestProperty("User-Agent", "DroidLivre/0.8.0 (Android)");
+        conn.setRequestProperty("User-Agent", "DroidLivre/0.9.0 (Android)");
         conn.setInstanceFollowRedirects(true);
         return conn;
     }

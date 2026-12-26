@@ -9,6 +9,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.LinkedHashMap;
 
 /** Algoritmo "Para voce": aprende localmente, no aparelho, sem conta e sem
  *  enviar dados. Sinais: apps instalados pela loja, paginas abertas, buscas
@@ -98,6 +99,15 @@ public class Recommender {
     public synchronized List<AppEntry> recommend(List<AppEntry> catalog,
                                     final Set<String> installedPkgs,
                                     final long now, int limit) {
+        return recommendExcluding(catalog, installedPkgs, null, now, limit);
+    }
+
+    /** Como recommend(), mas tambem exclui pacotes ja mostrados em outra
+     *  prateleira (0.9.0: recomendados sem repeticao entre prateleiras). */
+    public synchronized List<AppEntry> recommendExcluding(List<AppEntry> catalog,
+                                    final Set<String> installedPkgs,
+                                    final Set<String> excludePkgs,
+                                    final long now, int limit) {
         // 0.7.1: pontua cada candidato UMA vez. Antes o comparador chamava
         // score() (com tokenizacao por regex) a cada comparacao da
         // ordenacao do catalogo inteiro, na thread principal: ~293 ms na
@@ -106,7 +116,8 @@ public class Recommender {
         final List<AppEntry> pool = new ArrayList<>();
         final List<Double> scores = new ArrayList<>();
         for (AppEntry e : catalog) {
-            if (!installedPkgs.contains(e.packageName) && e.hasApk()) {
+            if (!installedPkgs.contains(e.packageName) && e.hasApk()
+                    && (excludePkgs == null || !excludePkgs.contains(e.packageName))) {
                 pool.add(e);
                 scores.add(score(e, now));
             }
@@ -140,6 +151,103 @@ public class Recommender {
                 if (chosen.add(e)) out.add(e);
                 if (out.size() >= limit) break;
             }
+        }
+        return out;
+    }
+
+
+    // ---------- 0.9.0: prateleiras por afinidade ----------
+    /** Uma prateleira personalizada ("Porque voce gosta de X"). */
+    public static class Shelf {
+        public final String kind; // "categoria" ou "autor"
+        public final String key;
+        public final List<AppEntry> apps;
+        Shelf(String kind, String key, List<AppEntry> apps) {
+            this.kind = kind; this.key = key; this.apps = apps;
+        }
+    }
+
+    private List<Map.Entry<String, Double>> topSignals(Map<String, Double> map,
+                                                       int limit, double min) {
+        List<Map.Entry<String, Double>> list = new ArrayList<>();
+        for (Map.Entry<String, Double> e : map.entrySet()) {
+            if (e.getValue() >= min) list.add(e);
+        }
+        Collections.sort(list, new Comparator<Map.Entry<String, Double>>() {
+            @Override public int compare(Map.Entry<String, Double> a,
+                                         Map.Entry<String, Double> b) {
+                return Double.compare(b.getValue(), a.getValue());
+            }
+        });
+        return list.size() > limit ? new ArrayList<>(list.subList(0, limit)) : list;
+    }
+
+    public synchronized List<String> topCategories(int limit) {
+        List<String> out = new ArrayList<>();
+        for (Map.Entry<String, Double> e : topSignals(categories, limit, 1.5)) {
+            out.add(e.getKey());
+        }
+        return out;
+    }
+
+    public synchronized List<String> topAuthors(int limit) {
+        List<String> out = new ArrayList<>();
+        for (Map.Entry<String, Double> e : topSignals(authors, limit, 2.0)) {
+            out.add(e.getKey());
+        }
+        return out;
+    }
+
+    /**
+     * Prateleiras "Porque voce gosta de X" (categorias e autores mais
+     * fortes), sem repetir app entre prateleiras, sem instalados e sem
+     * os pacotes de excludePkgs (ja mostrados em "Para voce").
+     * Sem sinais fortes devolve vazio: o Inicio usa as prateleiras
+     * normais (comeco frio continua util).
+     */
+    public synchronized List<Shelf> affinityShelves(List<AppEntry> catalog,
+                                    Set<String> installedPkgs,
+                                    Set<String> excludePkgs,
+                                    long now, int perShelf, int maxShelves) {
+        List<Shelf> out = new ArrayList<>();
+        Set<String> used = new HashSet<>();
+        if (excludePkgs != null) used.addAll(excludePkgs);
+        List<String[]> wanted = new ArrayList<>();
+        for (String c : topCategories(3)) wanted.add(new String[]{"categoria", c});
+        for (String a : topAuthors(2)) wanted.add(new String[]{"autor", a});
+        for (String[] w : wanted) {
+            if (out.size() >= maxShelves) break;
+            List<AppEntry> pool = new ArrayList<>();
+            List<Double> scores = new ArrayList<>();
+            for (AppEntry e : catalog) {
+                if (!e.hasApk() || installedPkgs.contains(e.packageName)
+                        || used.contains(e.packageName)) continue;
+                boolean match = "categoria".equals(w[0])
+                        ? e.categories.contains(w[1])
+                        : w[1].equals(e.author);
+                if (!match) continue;
+                pool.add(e);
+                scores.add(score(e, now));
+            }
+            if (pool.size() < 4) continue; // prateleira fraca nao entra
+            List<Integer> order = new ArrayList<>();
+            for (int i = 0; i < pool.size(); i++) order.add(i);
+            final List<Double> sc = scores;
+            final List<AppEntry> pl = pool;
+            Collections.sort(order, new Comparator<Integer>() {
+                @Override public int compare(Integer a, Integer b) {
+                    double sa = sc.get(a), sb = sc.get(b);
+                    if (Math.abs(sa - sb) > 0.001) return Double.compare(sb, sa);
+                    return Long.compare(pl.get(b).lastUpdated, pl.get(a).lastUpdated);
+                }
+            });
+            List<AppEntry> apps = new ArrayList<>();
+            for (int idx : order) {
+                AppEntry e = pool.get(idx);
+                if (used.add(e.packageName)) apps.add(e);
+                if (apps.size() >= perShelf) break;
+            }
+            if (apps.size() >= 4) out.add(new Shelf(w[0], w[1], apps));
         }
         return out;
     }

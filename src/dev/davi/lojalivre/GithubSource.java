@@ -1,6 +1,9 @@
 package dev.davi.lojalivre;
 
 import java.io.BufferedReader;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
@@ -99,6 +102,55 @@ public class GithubSource {
         new Project("00-Evan/shattered-pixel-dungeon", "com.shatteredpixel.shatteredpixeldungeon",
                 "Shattered Pixel Dungeon", "Roguelike livre muito bem avaliado",
                 "Puzzle Game", "GPL-3.0"),
+        // 0.9.0: verificados na VM em 26/12/2026 (release com APK)
+        new Project("T8RIN/ImageToolbox", "ru.tech.imageresizerdebug", "Image Toolbox",
+                "Edita, comprime e converte imagens", "Multimedia", "GPL-3.0"),
+        new Project("anilbeesetti/nextplayer", "dev.anilbeesetti.nextplayer", "Next Player",
+                "Player de video leve e moderno", "Multimedia", "Apache-2.0"),
+        new Project("OxygenCobalt/Auxio", "org.oxycblt.auxio", "Auxio",
+                "Player de musica local, simples e rapido", "Multimedia", "GPL-3.0"),
+        new Project("InfinityLoop1308/PipePipe", "InfinityLoop1308.NewPipeEnhanced", "PipePipe",
+                "Videos livres, fork avancado do NewPipe", "Multimedia", "GPL-3.0"),
+        new Project("deniscerri/ytdlnis", "com.deniscerri.ytdl", "YTDLnis",
+                "Baixa videos e audios com yt-dlp", "Multimedia", "GPL-3.0"),
+        new Project("proninyaroslav/libretorrent", "org.proninyaroslav.libretorrent", "LibreTorrent",
+                "Cliente torrent livre e completo", "Internet", "GPL-3.0"),
+        new Project("foobnix/LibreraReader", "com.foobnix.pro.pdf.reader", "Librera Reader",
+                "Leitor de livros, PDFs e quadrinhos", "Reading", "GPL-3.0"),
+        new Project("komikku-app/komikku", "app.komikku", "Komikku",
+                "Manga e quadrinhos, fork do Mihon", "Reading", "Apache-2.0"),
+        new Project("element-hq/element-x-android", "io.element.android.x", "Element X",
+                "Mensageiro Matrix rapido e seguro", "Messaging", "AGPL-3.0"),
+        new Project("simplex-chat/simplex-chat", "chat.simplex.app", "SimpleX",
+                "Mensagens sem identificadores de usuario", "Messaging", "AGPL-3.0"),
+        new Project("M66B/FairEmail", "eu.faircode.email", "FairEmail",
+                "E-mail livre, privado e completo", "Internet", "GPL-3.0"),
+        new Project("nextcloud/android", "com.nextcloud.client", "Nextcloud",
+                "Arquivos do seu servidor Nextcloud", "Connectivity", "GPL-2.0"),
+        new Project("tasks/tasks", "org.tasks", "Tasks.org",
+                "Tarefas e lembretes sincronizaveis", "System", "GPL-3.0"),
+        new Project("breezy-weather/breezy-weather", "org.breezyweather", "Breezy Weather",
+                "Previsao do tempo bonita e livre", "Science & Education", "LGPL-3.0"),
+        new Project("LawnchairLauncher/lawnchair", "app.lawnchair", "Lawnchair",
+                "Launcher estilo Pixel, personalizavel", "System", "Apache-2.0"),
+        new Project("aistra0528/Hail", "com.aistra.hail", "Hail",
+                "Congela apps com Shizuku ou root", "System", "GPL-3.0"),
+        new Project("NeoApplications/Neo-Store", "com.machiav3lli.fdroid", "Neo Store",
+                "Cliente F-Droid moderno e completo", "App Store & Updater", "GPL-3.0"),
+        new Project("aefyr/SAI", "com.aefyr.sai.fdroid", "SAI",
+                "Instala APKs divididos (split APKs)", "System", "GPL-3.0"),
+        new Project("bitfireAT/davx5-ose", "at.bitfire.davdroid", "DAVx5",
+                "Sincroniza contatos e calendarios CalDAV", "Connectivity", "GPL-3.0"),
+        new Project("brave/brave-browser", "com.brave.browser", "Brave",
+                "Navegador com bloqueio de anuncios", "Internet", "MPL-2.0"),
+        new Project("yairm210/Unciv", "com.unciv.app", "Unciv",
+                "Estrategia por turnos estilo Civilization", "Puzzle Game", "MPL-2.0"),
+        new Project("Swordfish90/Lemuroid", "com.swordfish.lemuroid", "Lemuroid",
+                "Emulador de varios consoles classicos", "Puzzle Game", "GPL-3.0"),
+        new Project("FossifyOrg/Notes", "org.fossify.notes", "Fossify Notes",
+                "Notas simples sem rastreio", "Writing", "GPL-3.0"),
+        new Project("FossifyOrg/Clock", "org.fossify.clock", "Fossify Clock",
+                "Relogio, alarme e cronometro sem rastreio", "System", "GPL-3.0"),
     };
 
     public interface Progress { void onStatus(String message); }
@@ -106,6 +158,15 @@ public class GithubSource {
     /** Busca todos os projetos (curados + personalizados). Falha de um
      *  projeto nao derruba os outros; rate limit vira erro claro. */
     public static List<AppEntry> fetchAll(List<String> customRepos, Progress progress)
+            throws IOException {
+        return fetchAll(customRepos, progress, null);
+    }
+
+    /** Com cache ETag em disco: sincronizar de novo nao gasta o limite
+     *  da API (resposta 304 usa o JSON guardado) e rate limit com cache
+     *  nao derruba a fonte. Essencial com 58 projetos curados. */
+    public static List<AppEntry> fetchAll(List<String> customRepos, Progress progress,
+                                          File cacheDir)
             throws IOException {
         List<Project> all = new ArrayList<>();
         for (Project p : CURATED) all.add(p);
@@ -120,7 +181,7 @@ public class GithubSource {
         for (Project p : all) {
             if (progress != null) progress.onStatus("GitHub: buscando " + p.name + "…");
             try {
-                AppEntry e = fetchOne(p);
+                AppEntry e = fetchOne(p, cacheDir);
                 if (e != null) out.add(e);
             } catch (RateLimit e) {
                 rateLimited++;
@@ -138,15 +199,45 @@ public class GithubSource {
     private static class RateLimit extends IOException { }
 
     public static AppEntry fetchOne(Project p) throws IOException {
+        return fetchOne(p, null);
+    }
+
+    public static AppEntry fetchOne(Project p, File cacheDir) throws IOException {
         String url = "https://api.github.com/repos/" + p.repo + "/releases/latest";
+        File jsonFile = null, etagFile = null;
+        String etag = "";
+        if (cacheDir != null) {
+            try {
+                if (!cacheDir.exists()) cacheDir.mkdirs();
+                String safe = p.repo.replaceAll("[^A-Za-z0-9._-]", "_");
+                jsonFile = new File(cacheDir, safe + ".json");
+                etagFile = new File(cacheDir, safe + ".etag");
+                if (etagFile.isFile() && jsonFile.isFile()) {
+                    etag = readSmallFile(etagFile).trim();
+                }
+            } catch (Throwable ignored) { jsonFile = null; etagFile = null; etag = ""; }
+        }
         HttpURLConnection conn = (HttpURLConnection) new URL(url).openConnection();
         conn.setConnectTimeout(15000);
         conn.setReadTimeout(30000);
-        conn.setRequestProperty("User-Agent", "DroidLivre/0.8.0 (Android)");
+        conn.setRequestProperty("User-Agent", "DroidLivre/0.9.0 (Android)");
         conn.setRequestProperty("Accept", "application/vnd.github+json");
+        if (!etag.isEmpty()) conn.setRequestProperty("If-None-Match", etag);
         int code = conn.getResponseCode();
-        if (code == 403 || code == 429) { conn.disconnect(); throw new RateLimit(); }
+        if (code == 304 && jsonFile != null && jsonFile.isFile()) {
+            conn.disconnect();
+            return parseRelease(readSmallFile(jsonFile), p);
+        }
+        if (code == 403 || code == 429) {
+            conn.disconnect();
+            // com cache guardado, rate limit nao apaga o app do catalogo
+            if (jsonFile != null && jsonFile.isFile()) {
+                return parseRelease(readSmallFile(jsonFile), p);
+            }
+            throw new RateLimit();
+        }
         if (code != 200) { conn.disconnect(); throw new IOException("GitHub HTTP " + code); }
+        String newEtag = conn.getHeaderField("ETag");
         StringBuilder sb = new StringBuilder();
         try (InputStream in = conn.getInputStream();
              BufferedReader r = new BufferedReader(
@@ -157,7 +248,50 @@ public class GithubSource {
         } finally {
             conn.disconnect();
         }
-        return parseRelease(sb.toString(), p);
+        String json = sb.toString();
+        if (jsonFile != null) {
+            try {
+                writeSmallFile(jsonFile, json);
+                if (newEtag != null && etagFile != null) {
+                    writeSmallFile(etagFile, newEtag);
+                }
+            } catch (Throwable ignored) { }
+        }
+        return parseRelease(json, p);
+    }
+
+    private static String readSmallFile(File f) throws IOException {
+        StringBuilder sb = new StringBuilder();
+        try (InputStream in = new FileInputStream(f);
+             BufferedReader r = new BufferedReader(
+                     new InputStreamReader(in, StandardCharsets.UTF_8))) {
+            char[] buf = new char[8192];
+            int n;
+            while ((n = r.read(buf)) >= 0) sb.append(buf, 0, n);
+        }
+        return sb.toString();
+    }
+
+    private static void writeSmallFile(File f, String content) throws IOException {
+        File tmp = new File(f.getParentFile(), f.getName() + ".tmp");
+        try (FileOutputStream out = new FileOutputStream(tmp)) {
+            out.write(content.getBytes(StandardCharsets.UTF_8));
+        }
+        if (!tmp.renameTo(f)) {
+            try (FileOutputStream out = new FileOutputStream(f)) {
+                out.write(content.getBytes(StandardCharsets.UTF_8));
+            }
+            tmp.delete();
+        }
+    }
+
+    /** Release mais recente da propria DroidLivre (auto-atualizacao). */
+    public static SelfUpdate.Release fetchSelfUpdate() throws IOException {
+        String json = httpGet("https://api.github.com/repos/" + SelfUpdate.REPO
+                + "/releases/latest", "application/vnd.github+json");
+        SelfUpdate.Release r = SelfUpdate.parseRelease(json);
+        if (r == null) throw new IOException("Release da DroidLivre sem versao legivel.");
+        return r;
     }
 
     /** Converte o JSON da release mais recente em AppEntry (testavel na JVM). */
@@ -248,7 +382,7 @@ public class GithubSource {
 
     /** Prefere universal/arm64 release; evita x86, debug e variantes fdroid
      *  quando ha a normal (assinatura da release oficial). */
-    static int assetScore(String name) {
+    public static int assetScore(String name) {
         String n = name.toLowerCase(Locale.ROOT);
         int s = 0;
         if (n.contains("universal")) s += 50;
@@ -264,6 +398,11 @@ public class GithubSource {
                 || n.contains("stable") || n.contains("core")) s += 8;
         if (n.contains("proprietary") || n.contains("gplay") || n.contains("huawei")
                 || n.contains("preview") || n.contains("-pro") || n.contains("full")) s -= 12;
+        // nunca o APK errado da release: webview, relogio, chave de teste
+        if (n.contains("webview") || n.contains("shell")) s -= 120;
+        if (n.contains("wearos") || n.contains("wear-os") || n.contains("testkey")) s -= 100;
+        if (n.contains("nonfree") || n.contains("non-free")) s -= 40;
+        if (n.contains("patreon")) s -= 25;
         return s;
     }
 
@@ -358,7 +497,7 @@ public class GithubSource {
         HttpURLConnection conn = (HttpURLConnection) new URL(url).openConnection();
         conn.setConnectTimeout(12000);
         conn.setReadTimeout(20000);
-        conn.setRequestProperty("User-Agent", "DroidLivre/0.8.0 (Android)");
+        conn.setRequestProperty("User-Agent", "DroidLivre/0.9.0 (Android)");
         if (accept != null) conn.setRequestProperty("Accept", accept);
         int code = conn.getResponseCode();
         if (code == 403 || code == 429) {

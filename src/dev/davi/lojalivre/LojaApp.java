@@ -39,7 +39,7 @@ public class LojaApp extends Application {
                     .format(new Date());
             FileWriter out = new FileWriter(new File(context.getFilesDir(), ERROR_FILE));
             try {
-                out.write(when + "\n" + sw.toString());
+                out.write(when + " [thread " + Thread.currentThread().getName() + "]\n" + sw.toString());
             } finally {
                 out.close();
             }
