@@ -313,7 +313,7 @@ public class TestParser {
                         .equals("https://x/repo/a.b/en-US/featureGraphic_x=.png"));
 
         // 10) 0.8.0: GitHub busca/metadados/README
-        check("github curados >= 25", GithubSource.CURATED.length >= 25);
+        check("github curados >= 55", GithubSource.CURATED.length >= 55);
         String searchJson = "{\"total_count\":2,\"items\":["
                 + "{\"full_name\":\"localsend/localsend\",\"description\":\"Envia arquivos\","
                 + "\"language\":\"Dart\",\"stargazers_count\":42000,"
@@ -381,6 +381,129 @@ public class TestParser {
         List<String> sugg = SearchEngine.suggest(filt, "vid", 5);
         check("sugestoes enquanto digita", sugg.size() == 3
                 && sugg.get(0).startsWith("Video"));
+
+        // 12) 0.8.1: decode dimensionado com teto de pixels (crash/OOM)
+        // captura 1080x2400 no carrossel (alvo 480): sample 4 = 270x600,
+        // leve para rolar com varias capturas na tela ao mesmo tempo
+        check("sample captura carrossel", ImageMath.computeSampleSize(1080, 2400, 480) == 4);
+        // tela cheia (alvo 900): teto de pixels forca sample 2 mesmo
+        // cabendo no lado alvo, senao seriam ~10 MB em ARGB
+        check("sample tela cheia com teto de pixels",
+                ImageMath.computeSampleSize(1080, 2400, 900) == 2);
+        long shotBytes = ImageMath.estimatedBytes(1080, 2400,
+                ImageMath.computeSampleSize(1080, 2400, 900), 2); // RGB_565
+        check("captura tela cheia <= ~1,3 MB em RGB_565", shotBytes <= 1_400_000);
+        check("sample arte gigante", ImageMath.computeSampleSize(8000, 8000, 900) >= 8);
+        check("sample icone pequeno nao reduz demais",
+                ImageMath.computeSampleSize(512, 512, 192) == 2
+                        && ImageMath.computeSampleSize(192, 192, 192) == 1);
+        check("sample dimensoes invalidas nao quebra",
+                ImageMath.computeSampleSize(0, -5, 480) == 1
+                        && ImageMath.computeSampleSize(100, 100, 0) >= 1);
+        // app sem captura: secao simplesmente nao aparece (lista vazia)
+        AppEntry semShot = new AppEntry();
+        check("app sem captura tem lista vazia (sem secao)",
+                semShot.screenshots != null && semShot.screenshots.isEmpty());
+
+
+        // 13) 0.9.0: auto-atualizacao, instaladores, arquivo e afinidade
+        check("versao 0.9.0 mais nova que 0.8.1",
+                SelfUpdate.isNewer("0.9.0", "0.8.1")
+                        && SelfUpdate.isNewer("v1.0.0", "0.9.9")
+                        && !SelfUpdate.isNewer("0.8.1", "0.8.1")
+                        && !SelfUpdate.isNewer("0.8.0", "0.9.0")
+                        && SelfUpdate.compare("0.10.0", "0.9.0") > 0);
+        String selfJson = "{\"tag_name\":\"v0.9.0\","
+                + "\"published_at\":\"2026-12-26T10:00:00Z\","
+                + "\"body\":\"Novidades da loja\",\"assets\":["
+                + "{\"name\":\"outro.apk\",\"size\":1,"
+                + "\"browser_download_url\":\"https://github.com/x/outro.apk\"},"
+                + "{\"name\":\"DroidLivre-0.9.0.apk\",\"size\":300000,"
+                + "\"digest\":\"sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\","
+                + "\"browser_download_url\":\"https://github.com/ddamasceno785-cloud/DroidLivre/releases/download/v0.9.0/DroidLivre-0.9.0.apk\"}]}";
+        SelfUpdate.Release self = SelfUpdate.parseRelease(selfJson);
+        check("self-update parseia release da loja", self != null
+                && self.version.equals("0.9.0") && self.hasApk()
+                && self.apkName.equals("DroidLivre-0.9.0.apk")
+                && self.hash.length() == 64 && self.size == 300000);
+        AppEntry selfEntry = SelfUpdate.toAppEntry(self);
+        check("self-update vira download verificado", selfEntry.hasApk()
+                && selfEntry.packageName.equals("dev.davi.lojalivre"));
+        check("nome de arquivo salvo legivel",
+                Installers.savedFileName("Não Faça Barulho", "0.6.3", "a.b")
+                        .equals("Nao-Faca-Barulho-0.6.3.apk")
+                        && Installers.savedFileName("", "", "com.termux")
+                                .equals("com.termux.apk")
+                        && Installers.savedFileName("A/B:C", "1.0 beta", "a.b")
+                                .equals("A-B-C-1.0-beta.apk"));
+        Installers.State[] states = Installers.states(true, true, false, "nao");
+        check("instaladores: estados honestos",
+                Installers.stateFor(states, Installers.SHIZUKU).available
+                        && !Installers.stateFor(states, Installers.INSTALLERX).available
+                        && !Installers.stateFor(states, Installers.ROOT).available
+                        && Installers.stateFor(states, Installers.SESSION).available
+                        && Installers.stateFor(states, Installers.SHARE).available
+                        && states.length == 6);
+        Installers.State[] states2 = Installers.states(false, false, true, "sim");
+        check("instaladores: installerx e root detectados",
+                Installers.stateFor(states2, Installers.INSTALLERX).available
+                        && Installers.stateFor(states2, Installers.ROOT).available
+                        && !Installers.stateFor(states2, Installers.SHIZUKU).available);
+        // afinidade: sem repetir entre prateleiras, sem instalados
+        Recommender recAff = new Recommender();
+        List<AppEntry> affCatalog = new ArrayList<>();
+        for (int i = 0; i < 16; i++) {
+            AppEntry e = new AppEntry();
+            e.packageName = "aff." + i;
+            e.name = "App " + i;
+            e.summary = "video musica player " + i;
+            e.author = i < 8 ? "AutorVideo" : "Outro";
+            e.categories.add(i < 12 ? "Multimedia" : "Internet");
+            e.apkName = "aff" + i + ".apk";
+            e.hash = "0123456789abcdef0123456789abcdef";
+            e.lastUpdated = System.currentTimeMillis() - i * 1000L;
+            e.prepareSearchText();
+            affCatalog.add(e);
+        }
+        recAff.record(affCatalog.get(0), 5.0);
+        recAff.record(affCatalog.get(1), 5.0);
+        Set<String> affInstalled = new HashSet<>(Arrays.asList("aff.0", "aff.1"));
+        List<AppEntry> affForYou = recAff.recommend(affCatalog, affInstalled,
+                System.currentTimeMillis(), 4);
+        Set<String> affUsed = new HashSet<>();
+        for (AppEntry e : affForYou) affUsed.add(e.packageName);
+        List<Recommender.Shelf> affShelves = recAff.affinityShelves(
+                affCatalog, affInstalled, affUsed,
+                System.currentTimeMillis(), 6, 3);
+        boolean affNoRepeat = true;
+        Set<String> seen = new HashSet<>(affUsed);
+        for (Recommender.Shelf shelf : affShelves) {
+            for (AppEntry e : shelf.apps) {
+                if (!seen.add(e.packageName)) affNoRepeat = false;
+                if (affInstalled.contains(e.packageName)) affNoRepeat = false;
+            }
+        }
+        check("afinidade gera prateleiras", !affShelves.isEmpty());
+        check("afinidade sem repeticao nem instalados", affNoRepeat);
+        check("afinidade categoria forte no topo",
+                recAff.topCategories(1).contains("Multimedia"));
+        Recommender cold = new Recommender();
+        check("comeco frio sem afinidade inventada",
+                cold.affinityShelves(affCatalog, new HashSet<String>(),
+                        null, System.currentTimeMillis(), 6, 3).isEmpty());
+        // asset errado da release nunca vence (webview/testkey)
+        check("asset webview/testkey penalizado",
+                GithubSource.assetScore("arm64_ChromePublic.apk")
+                        > GithubSource.assetScore("arm64_SystemWebView.apk")
+                        && GithubSource.assetScore("app.apk")
+                                > GithubSource.assetScore("app-testkey.apk"));
+        Set<String> curatedRepos = new HashSet<>();
+        boolean curatedDup = false;
+        for (GithubSource.Project pr : GithubSource.CURATED) {
+            if (!curatedRepos.add(pr.repo.toLowerCase())) curatedDup = true;
+        }
+        check("curados github sem duplicado", !curatedDup);
+        System.out.println("curados github=" + GithubSource.CURATED.length);
 
         System.out.println("RESULTADO " + passed + "/" + (passed + failed));
         if (failed > 0) System.exit(1);
